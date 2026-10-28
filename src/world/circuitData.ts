@@ -18,6 +18,8 @@ export interface CircuitData {
   origin: [number, number];
   /** Smoothing of the centreline (Gaussian σ, m): lighter for the finer OpenStreetMap traces. */
   smooth: number;
+  /** Track width (m) from OpenStreetMap, when tagged. */
+  width?: number;
   /** Flat [x0, z0, x1, z1, …] closed polyline. */
   pts: number[];
 }

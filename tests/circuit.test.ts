@@ -7,6 +7,7 @@ import { f1 } from '../src/modes/f1';
 import { Terrain } from '../src/world/terrain';
 import { TILE } from '../src/world/scenery';
 import { CarPhysics } from '../src/vehicle/carPhysics';
+import { computeRacingLine } from '../src/world/racingLine';
 
 const byId = (id: string) => CIRCUITS.find((c) => c.id === id)!;
 const circuitPath = (id: string) => new RoadPath(1, circuitRoad(f1.road, byId(id)), buildLap(byId(id)));
@@ -217,5 +218,67 @@ describe('banked physics', () => {
     const flat = drive(0, 1).maxAy;
     const banked = drive(Math.tan((19 * Math.PI) / 180), 1).maxAy;
     expect(banked).toBeGreaterThan(flat * 1.1);
+  });
+});
+
+describe('racing line', () => {
+  it.each(['mc-1929', 'it-1922', 'gb-1948'])('keeps to the track and gives speeds the car can really hold (%s)', (id) => {
+    // A bot steering onto the line (pure pursuit) at the line's target speeds, with the game's car physics.
+    const c = byId(id);
+    const r = new RoadPath(1, circuitRoad(f1.road, c), buildLap(c));
+    const line = computeRacingLine(r, f1.car);
+    const n = line.n;
+    const at = (a: Float32Array, s: number) => {
+      const f = s / DS, i = Math.floor(f), t = f - i;
+      return a[((i % n) + n) % n] * (1 - t) + a[(((i + 1) % n) + n) % n] * t;
+    };
+    for (let i = 0; i < n; i++) expect(Math.abs(line.u[i])).toBeLessThanOrEqual(r.params.width / 2 - f1.car.body.width / 2);
+    const car = new CarPhysics(f1.car);
+    const p0 = r.toWorld(0, at(line.u, 0));
+    car.reset(p0.x, p0.z, p0.h, at(line.v, 0));
+    car.gearbox.gear = 5;
+    const proj = { s: 0, u: 0, y: 0, h: 0, i: 0 };
+    let hint = 0, t = 0, off = 0, maxU = 0;
+    const dt = 1 / 240;
+    while (t < 200) {
+      r.project(car.x, car.z, hint, proj);
+      hint = proj.i;
+      if (proj.s >= r.lapLength) break;
+      const v = car.speed;
+      const look = 4 + v * 0.22;
+      const tgt = r.toWorld(proj.s + look, at(line.u, proj.s + look));
+      const alpha = Math.atan2(Math.sin(Math.atan2(tgt.x - car.x, tgt.z - car.z) - car.heading), Math.cos(Math.atan2(tgt.x - car.x, tgt.z - car.z) - car.heading));
+      const angle = Math.atan((2 * f1.car.wheelbase * Math.sin(alpha)) / look);
+      const want = at(line.v, proj.s + v * 0.12);
+      car.step(dt, { steer: Math.max(-1, Math.min(1, -angle / Math.max(car.steerLock(), 0.02))), throttle: v < want - 0.3 ? 1 : 0, brake: v > want + 0.6 ? Math.min(1, (v - want) * 0.5) : 0, handbrake: 0 }, { abs: true, autoGear: true, help: 0.7 });
+      t += dt;
+      // Off = the car's centre beyond the kerbs (the barriers stand just behind them at Monaco).
+      if (Math.abs(proj.u) > r.params.width / 2 + 1.2) off += dt;
+      maxU = Math.max(maxU, Math.abs(proj.u));
+    }
+    expect(maxU).toBeLessThan(r.params.width / 2 + 1.2);
+    let profile = 0;
+    for (let i = 0; i < n; i++) profile += DS / line.v[i];
+    expect(off).toBe(0);
+    // The bot loses a little to its own lag; much more would mean the line asks for the impossible.
+    expect(t / profile).toBeLessThan(1.06);
+    // Slowest corner and top speed are in the right range for an F1.
+    expect(Math.min(...line.v) * 3.6).toBeGreaterThan(35);
+    expect(Math.max(...line.v) * 3.6).toBeGreaterThan(280);
+  }, 120000);
+
+  it('swings wide before a hairpin, clips the apex, and runs wide again (Monaco, Loews)', () => {
+    const lap = buildLap(byId('mc-1929'));
+    const r = new RoadPath(1, circuitRoad(f1.road, byId('mc-1929')), lap);
+    const line = computeRacingLine(r, f1.car);
+    // Tightest left-hander: the hairpin (κ > 0 turns left, +u is the left side).
+    let apex = 0;
+    for (let i = 0; i < lap.n; i++) if (lap.kappa[i] > lap.kappa[apex]) apex = i;
+    const half = r.params.width / 2 - f1.car.body.width / 2;
+    expect(line.u[apex]).toBeGreaterThan(half * 0.6);
+    expect(line.u[apex - 15]).toBeLessThan(line.u[apex] - 2);
+    // Taken slowly, as in reality (about 48 km/h).
+    expect(line.v[apex] * 3.6).toBeGreaterThan(30);
+    expect(line.v[apex] * 3.6).toBeLessThan(60);
   });
 });

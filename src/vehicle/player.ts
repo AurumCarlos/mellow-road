@@ -49,6 +49,8 @@ export class Player {
   readonly tailMat = new THREE.MeshBasicMaterial({ vertexColors: true });
   private body: Body = { x: 0, z: 0, vx: 0, vz: 0, w: 0, invMass: 0, invInertia: 0 };
   private cs: number[] = [];
+  /** Barrier gaps on the right (motorway slip roads), set from the world. */
+  railGapAt: ((s: number) => boolean) | null = null;
   /** Road profile of the current world (a circuit overrides the mode's own). */
   private rp: RoadParams;
 
@@ -74,6 +76,8 @@ export class Player {
 
   place(world: World, s: number, u: number, speed: number): void {
     this.rp = world.road.params;
+    const layout = world.highway?.layout;
+    this.railGapAt = layout ? (s: number) => layout.railGap(s) : null;
     const p = world.road.toWorld(s, u);
     this.phys.reset(p.x, p.z, p.h, speed);
     this.phys.gearbox.gear = 1;
@@ -131,15 +135,16 @@ export class Player {
   }
 
   /** Surface grip and rolling drag at lateral offset u. */
-  private surface(u: number, wet: number): [number, number] {
+  private surface(u: number, wet: number, onRamp = false): [number, number] {
     const p = this.rp;
     const a = Math.abs(u);
     const w2 = p.width / 2;
     const kerb = w2 + (p.kerbs ? 1.2 : 0);
+    const shoulder = u > 0 ? (p.shoulderLeft ?? p.shoulder) : p.shoulder;
     let g: number, d: number;
-    if (a <= w2) [g, d] = [1, 0];
+    if (a <= w2 || onRamp) [g, d] = [1, 0];
     else if (a <= kerb) [g, d] = [0.95, 0.004];
-    else if (a <= kerb + p.shoulder) [g, d] = p.markings === 'highway' ? [0.95, 0.002] : [0.72, 0.03];
+    else if (a <= kerb + shoulder) [g, d] = p.markings === 'highway' ? [0.95, 0.002] : [0.72, 0.03];
     else [g, d] = [0.6, 0.05];
     return [g * wet, d];
   }
@@ -177,7 +182,7 @@ export class Player {
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
       const u = pr.u + (w.wx - ph.x) * ch - (w.wz - ph.z) * sh;
-      const [g, d] = this.surface(u, wet);
+      const [g, d] = this.surface(u, wet, world.highway?.layout.rampHeight(pr.s, u) != null);
       ph.grip[k] = g;
       ph.drag[k] = d;
     }
@@ -195,7 +200,9 @@ export class Player {
       const dx = w.wx - ph.x;
       const dz = w.wz - ph.z;
       const u = pr.u + dx * ch - dz * sh;
-      if (Math.abs(u) <= hw) {
+      const ramp = Math.abs(u) > hw ? world.highway?.layout.pavedHeight(pr.s, u, pr.y) ?? null : null;
+      if (ramp !== null) this.ground[k] = ramp;
+      else if (Math.abs(u) <= hw) {
         const along = dx * sh + dz * ch;
         const kerb = this.rp.kerbs && Math.abs(u) > this.rp.width / 2 ? 0.05 : 0;
         this.ground[k] = pr.y + roadSlope * along + bank * u + kerb;
@@ -246,7 +253,7 @@ export class Player {
   /** Guard rails: resolve each body corner that crosses a rail like a wall contact. */
   private rails(): number {
     const p = this.rp;
-    const railU = p.width / 2 + p.shoulder - 0.45;
+    const railFor = (side: number) => p.width / 2 + (side > 0 ? (p.shoulderLeft ?? p.shoulder) : p.shoulder) - 0.45;
     const ph = this.phys;
     const pr = this.proj;
     const ch = Math.cos(pr.h);
@@ -254,6 +261,9 @@ export class Player {
     corners(this.obb, this.cs);
     let maxJ = 0;
     for (const side of [1, -1]) {
+      // No barrier where a slip road leaves or joins: you may take the exit.
+      if (side < 0 && this.railGapAt?.(pr.s)) continue;
+      const railU = railFor(side);
       let worst = 0;
       let wx = 0, wz = 0;
       for (let k = 0; k < 4; k++) {
@@ -266,7 +276,8 @@ export class Player {
           wz = cz;
         }
       }
-      if (worst <= 0) continue;
+      // Far beyond the line means the car is elsewhere (slip road, overpass), not in the barrier.
+      if (worst <= 0 || worst > 2.5) continue;
       const nx = ch * side, nz = -sh * side;
       const b = this.body;
       b.x = ph.x; b.z = ph.z; b.vx = ph.velX; b.vz = ph.velZ; b.w = ph.r;

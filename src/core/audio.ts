@@ -7,7 +7,74 @@ export interface AudioFrame {
   slide: number;
   cylinders: number;
   brightness: number;
+  /** Recorded engine bank to play (a key of ENGINE_BANKS); the synth is used without one. */
+  bank: string;
   active: boolean;
+}
+
+interface EngineLoop {
+  file: string;
+  /** Steady engine speed of the recording and its cylinder count (sets its firing frequency). */
+  rpm: number;
+  cyl: number;
+}
+
+/**
+ * Real engine recordings (see public/sounds/CREDITS.md), lowest rpm first.
+ * Each loop is pitched to the firing frequency of the simulated engine and
+ * neighbouring loops crossfade on a log scale.
+ */
+const ENGINE_BANKS: Record<string, EngineLoop[]> = {
+  highway: [
+    { file: 'i4s_idle', rpm: 877, cyl: 4 },
+    { file: 'i4_rev', rpm: 2274, cyl: 4 },
+    { file: 'f4_rev', rpm: 5472, cyl: 4 },
+  ],
+  drift: [
+    { file: 'i6_idle', rpm: 757, cyl: 6 },
+    { file: 'i6t_rev', rpm: 3530, cyl: 6 },
+    { file: 'v6_rev', rpm: 4111, cyl: 6 },
+  ],
+  f1: [
+    { file: 'v8f_idle', rpm: 1087, cyl: 8 },
+    { file: 'v8f_rev', rpm: 1657, cyl: 8 },
+    { file: 'v8f_hi', rpm: 4342, cyl: 8 },
+  ],
+};
+
+/** Level of the recorded engine relative to the rest of the mix. */
+const SAMPLE_LEVEL = 0.45;
+
+/** Recorded tyre squeal (see public/sounds/CREDITS.md) and its level at a full slide. */
+const SQUEAL_FILE = 'tyre_squeal';
+const SQUEAL_LEVEL = 0.27;
+
+/**
+ * Builds a seamless loop from a recording: drops `skip` seconds at the start
+ * (decoder warm-up), then blends the last `fade` seconds back over the head
+ * with an equal-power crossfade, and normalises it to a steady loudness.
+ */
+function crossfadeLoop(ctx: BaseAudioContext, raw: AudioBuffer, skip: number, fade: number): AudioBuffer {
+  const sr = raw.sampleRate;
+  const x = raw.getChannelData(0);
+  const a = Math.round(skip * sr);
+  const f = Math.round(fade * sr);
+  const len = x.length - a - f;
+  const out = ctx.createBuffer(1, len, sr);
+  const y = out.getChannelData(0);
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    let v = x[a + i];
+    if (i < f) {
+      const k = (i / f) * Math.PI * 0.5;
+      v = v * Math.sin(k) + x[a + len + i] * Math.cos(k);
+    }
+    y[i] = v;
+    sum += v * v;
+  }
+  const gain = 0.2 / Math.sqrt(sum / len || 1);
+  for (let i = 0; i < len; i++) y[i] *= gain;
+  return out;
 }
 
 /** Soft pad chords (Hz), slowly cycling. */
@@ -19,10 +86,11 @@ const CHORDS = [
 ];
 
 /**
- * Everything is synthesised: engine = detuned sawtooth/square stack through
- * a throttle-dependent low-pass, wind and tyres = filtered noise, impacts =
- * a short pitched-down sine with a noise burst. The context is created on
- * the first user gesture, as browsers require.
+ * Engine = looped real recordings pitched to the simulated rpm, with a
+ * throttle-dependent low-pass (a synthesised sawtooth/square stack stands
+ * in until they load, or if they cannot). Tyres = a looped recorded squeal
+ * (filtered noise until it loads), wind = filtered noise, impacts = a short pitched-down sine with a noise burst. The context is
+ * created on the first user gesture, as browsers require.
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -42,6 +110,12 @@ export class AudioEngine {
   private chordT = 0;
   private volume = 0.7;
   private music = true;
+  private samples = new Map<string, AudioBuffer>();
+  private smpFilter!: BiquadFilterNode;
+  private smpGain!: GainNode;
+  private bank = '';
+  private layers: { src: AudioBufferSourceNode; gain: GainNode; loop: EngineLoop }[] = [];
+  private squeal: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
 
   get ready(): boolean {
     return this.ctx !== null;
@@ -102,6 +176,13 @@ export class AudioEngine {
       this.osc.push(o);
       this.oscGain.push(g);
     }
+    this.smpFilter = ctx.createBiquadFilter();
+    this.smpFilter.type = 'lowpass';
+    this.smpFilter.Q.value = 0.5;
+    this.smpGain = ctx.createGain();
+    this.smpGain.gain.value = 0;
+    this.smpFilter.connect(this.smpGain).connect(this.master);
+    void this.loadSamples(ctx);
 
     const noiseSrc = (filter: BiquadFilterNode, gain: GainNode) => {
       const src = ctx.createBufferSource();
@@ -152,6 +233,54 @@ export class AudioEngine {
     }
   }
 
+  private async loadSamples(ctx: AudioContext): Promise<void> {
+    const files = new Set(Object.values(ENGINE_BANKS).flatMap((b) => b.map((l) => l.file)));
+    files.add(SQUEAL_FILE);
+    await Promise.all(
+      [...files].map(async (file) => {
+        try {
+          const res = await fetch(`${import.meta.env.BASE_URL}sounds/${file}.mp3`);
+          if (!res.ok) return;
+          this.samples.set(file, await ctx.decodeAudioData(await res.arrayBuffer()));
+        } catch {
+          // Missing or undecodable: that bank keeps the synth.
+        }
+      }),
+    );
+    const raw = this.samples.get(SQUEAL_FILE);
+    if (!raw) return;
+    const src = ctx.createBufferSource();
+    src.buffer = crossfadeLoop(ctx, raw, 0.25, 0.5);
+    src.loop = true;
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    src.connect(gain).connect(this.master);
+    src.start();
+    this.squeal = { src, gain };
+  }
+
+  /** Starts the loops of a bank (stopping the previous one), or none. */
+  private setBank(ctx: AudioContext, bank: string): void {
+    for (const l of this.layers) {
+      l.src.stop();
+      l.src.disconnect();
+      l.gain.disconnect();
+    }
+    this.layers = [];
+    this.bank = bank;
+    for (const loop of ENGINE_BANKS[bank] ?? []) {
+      const src = ctx.createBufferSource();
+      const buffer = this.samples.get(loop.file)!;
+      src.buffer = buffer;
+      src.loop = true;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      src.connect(gain).connect(this.smpFilter);
+      src.start(0, Math.random() * buffer.duration);
+      this.layers.push({ src, gain, loop });
+    }
+  }
+
   setVolume(v: number): void {
     this.volume = clamp(v, 0, 1);
     if (this.ctx) this.master.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.1);
@@ -172,14 +301,43 @@ export class AudioEngine {
     for (let i = 0; i < this.osc.length; i++) this.osc[i].frequency.setTargetAtTime(Math.max(20, fire * mult[i]), t, 0.03);
     this.oscGain[2].gain.setTargetAtTime(0.06 + f.brightness * 0.16, t, 0.2);
     this.engFilter.frequency.setTargetAtTime(220 + fire * 1.6 + f.throttle * (700 + 1600 * f.brightness), t, tc);
-    this.engGain.gain.setTargetAtTime(on * (0.045 + f.throttle * 0.07), t, tc);
+
+    const loops = ENGINE_BANKS[f.bank];
+    const loaded = !!loops && loops.every((l) => this.samples.has(l.file));
+    if ((loaded ? f.bank : '') !== this.bank) this.setBank(ctx, loaded ? f.bank : '');
+    const sampled = this.layers.length > 0;
+    this.engGain.gain.setTargetAtTime(sampled ? 0 : on * (0.045 + f.throttle * 0.07), t, tc);
+    if (sampled) {
+      // Equal-power crossfade between the two loops whose firing frequencies bracket the engine's.
+      const x = Math.log(Math.max(f.rpm, 300) * f.cylinders);
+      const pts = this.layers.map((l) => Math.log(l.loop.rpm * l.loop.cyl));
+      for (let i = 0; i < this.layers.length; i++) {
+        const l = this.layers[i];
+        let w: number;
+        if (x <= pts[i]) w = i === 0 ? 1 : Math.sin(clamp((x - pts[i - 1]) / (pts[i] - pts[i - 1]), 0, 1) * Math.PI * 0.5);
+        else w = i === pts.length - 1 ? 1 : Math.cos(clamp((x - pts[i]) / (pts[i + 1] - pts[i]), 0, 1) * Math.PI * 0.5);
+        const rate = clamp((Math.max(f.rpm, 300) * f.cylinders) / (l.loop.rpm * l.loop.cyl), 0.25, 3);
+        l.src.playbackRate.setTargetAtTime(rate, t, 0.03);
+        l.gain.gain.setTargetAtTime(w, t, 0.04);
+      }
+      // Off throttle the engine is muffled and quieter; on load it opens up.
+      this.smpFilter.frequency.setTargetAtTime(1200 + f.throttle * (5000 + 6000 * f.brightness), t, tc);
+      this.smpGain.gain.setTargetAtTime(on * SAMPLE_LEVEL * (0.4 + 0.6 * f.throttle), t, tc);
+    }
 
     const sp = clamp(f.speed / 70, 0, 1.6);
     this.windFilter.frequency.setTargetAtTime(250 + sp * 1400, t, 0.2);
     this.windGain.gain.setTargetAtTime(on * sp * sp * 0.12, t, 0.2);
     const sq = clamp(f.slide, 0, 1) * clamp(f.speed / 8, 0, 1);
-    this.tyreGain.gain.setTargetAtTime(on * sq * 0.07, t, 0.06);
-    this.tyreFilter.frequency.setTargetAtTime(700 + sq * 400, t, 0.1);
+    if (this.squeal) {
+      // Recorded squeal: louder and a little higher as the slide grows.
+      this.tyreGain.gain.setTargetAtTime(0, t, 0.06);
+      this.squeal.gain.gain.setTargetAtTime(on * SQUEAL_LEVEL * sq ** 1.3, t, 0.06);
+      this.squeal.src.playbackRate.setTargetAtTime(0.88 + sq * 0.2 + clamp(f.speed / 60, 0, 1) * 0.08, t, 0.1);
+    } else {
+      this.tyreGain.gain.setTargetAtTime(on * sq * 0.07, t, 0.06);
+      this.tyreFilter.frequency.setTargetAtTime(700 + sq * 400, t, 0.1);
+    }
 
     this.musicGain.gain.setTargetAtTime(this.music ? 0.05 : 0, t, 1.5);
     this.chordT += dt;

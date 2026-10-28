@@ -82,6 +82,7 @@ for (const f of g.features) {
     origin: [a[0], a[1]],
     smooth: trace ? 2.5 : 5,
     pts: trace ? trace.pts : pts,
+    width: trace?.width ?? null,
   });
 }
 const order = Object.keys(META);
@@ -90,10 +91,10 @@ list.sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id));
 let s = `// Generated from https://github.com/bacinger/f1-circuits (MIT, © Tomislav Bacinger).\n`;
 s += `// Centrelines in local metres: x = east, z = south, polyline from the survey, in race direction.\n`;
 s += `// Where scripts/traces/<id>.json exists, the centreline comes from OpenStreetMap instead\n// (© OpenStreetMap contributors, ODbL), starting on the start/finish line.\n\n`;
-s += `export interface CircuitData {\n  id: string;\n  name: string;\n  country: string;\n  /** On the current F1 calendar. */\n  current: boolean;\n  /** Official lap length (m). */\n  length: number;\n  firstGp: number;\n  /** Start/finish line, in metres along the lap from the first point. */\n  startAt: number;\n  /** GPS position [lon, lat] of the local frame origin (first surveyed point). */\n  origin: [number, number];\n  /** Smoothing of the centreline (Gaussian σ, m): lighter for the finer OpenStreetMap traces. */\n  smooth: number;\n  /** Flat [x0, z0, x1, z1, …] closed polyline. */\n  pts: number[];\n}\n\n`;
+s += `export interface CircuitData {\n  id: string;\n  name: string;\n  country: string;\n  /** On the current F1 calendar. */\n  current: boolean;\n  /** Official lap length (m). */\n  length: number;\n  firstGp: number;\n  /** Start/finish line, in metres along the lap from the first point. */\n  startAt: number;\n  /** GPS position [lon, lat] of the local frame origin (first surveyed point). */\n  origin: [number, number];\n  /** Smoothing of the centreline (Gaussian σ, m): lighter for the finer OpenStreetMap traces. */\n  smooth: number;\n  /** Track width (m) from OpenStreetMap, when tagged. */\n  width?: number;\n  /** Flat [x0, z0, x1, z1, …] closed polyline. */\n  pts: number[];\n}\n\n`;
 s += `export const CIRCUITS: CircuitData[] = [\n`;
 for (const c of list) {
-  s += `  {\n    id: '${c.id}',\n    name: '${c.name.replace(/'/g, "\\'")}',\n    country: '${c.country.replace(/'/g, "\\'")}',\n    current: ${c.current},\n    length: ${c.length},\n    firstGp: ${c.firstGp},\n    startAt: ${c.startAt},\n    origin: [${c.origin.join(', ')}],\n    smooth: ${c.smooth},\n    pts: [${c.pts.join(',')}],\n  },\n`;
+  s += `  {\n    id: '${c.id}',\n    name: '${c.name.replace(/'/g, "\\'")}',\n    country: '${c.country.replace(/'/g, "\\'")}',\n    current: ${c.current},\n    length: ${c.length},\n    firstGp: ${c.firstGp},\n    startAt: ${c.startAt},\n    origin: [${c.origin.join(', ')}],\n    smooth: ${c.smooth},\n${c.width ? `    width: ${c.width},\n` : ''}    pts: [${c.pts.join(',')}],\n  },\n`;
 }
 s += `];\n`;
 fs.writeFileSync(out, s);

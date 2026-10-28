@@ -45,7 +45,8 @@ export const f1: ModeConfig = {
     cgToFront: 1.95,
     track: 1.6,
     cgHeight: 0.3,
-    wheelRadius: 0.33,
+    // 18-inch rims with 720 mm tyres, as on the 2022+ cars.
+    wheelRadius: 0.36,
     front: { B: 12, C: 1.55, E: 0.3, mu: 1.75, loadSens: 0.1, nominalLoad: 1800, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72 },
     rear: { B: 12, C: 1.55, E: 0.3, mu: 1.8, loadSens: 0.1, nominalLoad: 2100, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72 },
     rollDistFront: 0.55,
@@ -69,7 +70,8 @@ export const f1: ModeConfig = {
     },
     gears: [13, 11, 9.4, 8.1, 7, 6.1, 5.3, 4.7],
     reverseRatio: 12,
-    finalDrive: 1,
+    // Compensates the larger wheels (0.36 / 0.33) so speed per gear and wheel force are unchanged.
+    finalDrive: 0.36 / 0.33,
     drivetrainEff: 0.92,
     shiftTime: 0.06,
     upshiftRpm: 12300,

@@ -65,7 +65,7 @@ function buildProfile(road: RoadPath): Strip[] {
     add(-W - 1.2, -W, kerb, 0.05);
     edge += 1.2;
   }
-  add(edge, edge + p.shoulder, shoulder, -0.02);
+  add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, -0.02);
   add(-edge - p.shoulder, -edge, shoulder, -0.02);
   return strips;
 }
@@ -74,6 +74,14 @@ export interface RoadChunk {
   index: number;
   group: THREE.Group;
   dispose(): void;
+}
+
+/** Optional per-sample tweaks from the motorway layout (junctions). */
+export interface RoadHooks {
+  /** Right edge line dashed (a slip lane beside lane 0). */
+  rightEdgeDashed?: (i: number) => boolean;
+  /** No barrier on this side here (a slip road leaves or joins). */
+  railGap?: (i: number, side: 1 | -1) => boolean;
 }
 
 export interface RoadMaterials {
@@ -95,7 +103,13 @@ const BOARDS = [0xf2f2ef, 0x1d3b6e, 0xc8102e, 0x0a6e4f, 0xf2c200, 0x1b1b1d, 0x6b
  * @param skirtDepth how far the skirt on each side of sample i drops (2 m by
  * default; circuits drop it to the ground so raised sections read as walls).
  */
-export function buildRoadChunk(road: RoadPath, c: number, mats: RoadMaterials, skirtDepth: (i: number, side: 1 | -1) => number = () => 2): RoadChunk {
+export function buildRoadChunk(
+  road: RoadPath,
+  c: number,
+  mats: RoadMaterials,
+  skirtDepth: (i: number, side: 1 | -1) => number = () => 2,
+  hooks: RoadHooks = {},
+): RoadChunk {
   const i0 = c * CHUNK_SAMPLES;
   const i1 = i0 + CHUNK_SAMPLES;
   const ox = road.x(i0);
@@ -103,6 +117,16 @@ export function buildRoadChunk(road: RoadPath, c: number, mats: RoadMaterials, s
   const oz = road.z(i0);
   const p = road.params;
   const strips = buildProfile(road);
+  if (hooks.rightEdgeDashed) {
+    // The solid right edge line turns dashed beside a slip lane.
+    const W = p.width / 2;
+    const edge = strips.find((s) => Math.abs(s.u0 + W - 0.25) < 1e-6);
+    if (edge) {
+      const solid = edge.color;
+      const asphalt = strips.find((s) => Math.abs(s.u0 + W) < 1e-6)?.color ?? solid;
+      edge.color = (i) => (hooks.rightEdgeDashed!(i) && i % 6 >= 2 ? asphalt(i) : solid(i));
+    }
+  }
   const g = new GeomBuilder();
   const lamps = new GeomBuilder();
   const fence = new GeomBuilder();
@@ -129,6 +153,7 @@ export function buildRoadChunk(road: RoadPath, c: number, mats: RoadMaterials, s
     uMax = Math.max(uMax, s.u1);
   }
   const railU = p.width / 2 + p.shoulder - 0.4;
+  const railFor = (side: number) => (side > 0 ? p.width / 2 + (p.shoulderLeft ?? p.shoulder) - 0.4 : railU);
   const depthL: number[] = [];
   const depthR: number[] = [];
   for (let i = i0; i <= i1; i++) {
@@ -167,8 +192,9 @@ export function buildRoadChunk(road: RoadPath, c: number, mats: RoadMaterials, s
 
     if (p.rails) {
       const metal = 0xa9adb0;
-      for (const side of [1, -1]) {
-        const u = side * railU;
+      for (const side of [1, -1] as const) {
+        if (hooks.railGap?.(i, side)) continue;
+        const u = side * railFor(side);
         const b0 = pt(i, u, 0.5), t0 = pt(i, u, 0.82), b1 = pt(i + 1, u, 0.5), t1 = pt(i + 1, u, 0.82);
         g.quad(b0, t0, b1, t1, metal);
         g.quad(t0, b0, t1, b1, metal);

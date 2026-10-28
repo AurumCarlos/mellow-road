@@ -28,6 +28,8 @@ export interface Settings {
   showDriftScore: boolean;
   /** Small map of the road just ahead, top right. */
   showMinimap: boolean;
+  /** Ideal line drawn on circuits: off, through corners and braking zones only, or all round. */
+  racingLine: 'off' | 'corners' | 'full';
   lastMode: ModeId;
   /** Circuit id, or '' for the endless procedural road. */
   track: string;
@@ -50,6 +52,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showStats: false,
   showDriftScore: false,
   showMinimap: true,
+  racingLine: 'off',
   lastMode: 'highway',
   track: '',
 };

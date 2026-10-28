@@ -479,7 +479,8 @@ export function circuitRoad(base: RoadParams, data: CircuitData): RoadParams {
   const city = data.id === 'mc-1929';
   return {
     ...base,
-    width: WIDTH[data.id] ?? 13,
+    // Real width where OpenStreetMap gives one, else a typical width for the kind of circuit.
+    width: data.width ?? WIDTH[data.id] ?? 13,
     lanes: 1,
     shoulder: street ? 1.8 : 7,
     elevAmp: 0,

@@ -4,12 +4,14 @@ import { approach, clamp, lerp, lerpAngle, smoothstep, wrapAngle } from '../core
 import type { TrafficParams } from '../modes/types';
 import { CarVisual, KIND_DIMS, type CarKind, type CarMaterials } from '../vehicle/carModel';
 import type { Player } from '../vehicle/player';
+import { ENTRY_TO, EXIT_FROM, EXIT_TO, type HighwayLayout, type Junction } from '../world/highway';
 import type { RoadPath, RoadPoint, RoadProjection } from '../world/road';
 import { IDM_CAR, IDM_TRUCK, idmAccel, type IdmParams } from './idm';
 import { resolveContact, separate, staticBody, type Body } from './impulse';
 import { corners, obbOverlap, type OBB } from './sat';
 
-type State = 'lane' | 'free' | 'recover';
+/** parked: broken down on the hard shoulder; ramp: on a slip road (leaving or joining). */
+type State = 'lane' | 'free' | 'recover' | 'ramp' | 'parked';
 
 interface TCar {
   kind: CarKind;
@@ -51,6 +53,35 @@ interface TCar {
   beside: boolean;
   hint: number;
   obb: OBB;
+  /** Slip road being followed, and whether it is the exit. */
+  ramp: { j: Junction; exit: boolean } | null;
+  /** 0..1 progress of the merge from the acceleration lane into lane 0 (0 = not merging). */
+  mergeT: number;
+  /** Height above the motorway (slip roads). */
+  yOff: number;
+  /** Arc length of the breakdown this car stands for (parked cars), else NaN. */
+  parkedAt: number;
+  /** Junction already considered for leaving (so each car decides once). */
+  exitChecked: number;
+  exiting: boolean;
+}
+
+/** A car on the other carriageway: drives towards us at a steady pace, no interaction. */
+interface Oncoming {
+  kind: CarKind;
+  visual: CarVisual;
+  s: number;
+  u: number;
+  v: number;
+  lane: number;
+  x: number;
+  z: number;
+  y: number;
+  h: number;
+  px: number;
+  pz: number;
+  py: number;
+  ph: number;
 }
 
 export interface Impact {
@@ -89,7 +120,14 @@ export class Traffic {
   readonly impacts: Impact[] = [];
   density = 1;
   private laneW: number;
-  private railU: number;
+  /** Barrier lines on each side of our carriageway. */
+  private railL: number;
+  private railR: number;
+  /** Motorway layout (junctions, breakdowns, oncoming carriageway), if any. */
+  private layout: HighwayLayout | null = null;
+  private oncoming: Oncoming[] = [];
+  private parked = new Set<number>();
+  private entryTimer = 0;
 
   constructor(
     private road: RoadPath,
@@ -100,7 +138,12 @@ export class Traffic {
     this.rng = mulberry32(seed ^ 0x51ed27);
     const p = road.params;
     this.laneW = p.width / p.lanes;
-    this.railU = p.width / 2 + p.shoulder - 0.45;
+    this.railR = p.width / 2 + p.shoulder - 0.45;
+    this.railL = p.width / 2 + (p.shoulderLeft ?? p.shoulder) - 0.45;
+  }
+
+  setLayout(layout: HighwayLayout | null): void {
+    this.layout = layout;
   }
 
   get count(): number {
@@ -129,7 +172,7 @@ export class Traffic {
     return visual;
   }
 
-  private release(c: TCar): void {
+  private release(c: { kind: CarKind; visual: CarVisual }): void {
     c.visual.root.visible = false;
     c.visual.setBlinker(0, false);
     let list = this.pool.get(c.kind);
@@ -137,7 +180,7 @@ export class Traffic {
     list.push(c.visual);
   }
 
-  private spawn(s: number, lane: number): void {
+  private spawn(s: number, lane: number): TCar {
     const r = this.rng();
     const truckOk = lane <= 1;
     const kind: CarKind = truckOk && r < this.params.truckShare * (lane === 0 ? 1 : 0.35) ? 'truck' : r > 0.85 ? 'van' : r > 0.6 ? 'hatch' : 'sedan';
@@ -176,17 +219,24 @@ export class Traffic {
       beside: false,
       hint: Math.floor(s / 2),
       obb: { x: 0, z: 0, heading: 0, hl: d.length / 2, hw: d.width / 2 },
+      ramp: null,
+      mergeT: 0,
+      yOff: 0,
+      parkedAt: NaN,
+      exitChecked: NaN,
+      exiting: false,
     };
     this.poseFromRoad(c);
     c.px = c.x; c.pz = c.z; c.py = c.y; c.ph = c.h;
     this.cars.push(c);
+    return c;
   }
 
   private poseFromRoad(c: TCar): void {
     const p = this.road.toWorld(c.s, c.u, this.tmpP);
     c.x = p.x;
     c.z = p.z;
-    c.y = p.y;
+    c.y = p.y + c.yOff;
     c.h = p.h + c.yawOff;
   }
 
@@ -209,11 +259,172 @@ export class Traffic {
         this.spawn(s, k);
       }
     }
+    if (this.layout) {
+      // The other carriageway, already busy.
+      const lanesU = this.layout.oncomingLanes;
+      for (let k = 0; k < lanesU.length; k++) {
+        const n = Math.round((this.params.perKmPerLane * this.density * 1.7) / 1.4);
+        for (let i = 0; i < n; i++) this.spawnOncoming(sPlayer - 500 + ((i + this.rng() * 0.5) / n) * 1700, k);
+      }
+    }
   }
 
   clear(): void {
     for (const c of this.cars) this.release(c);
+    for (const o of this.oncoming) this.release(o);
     this.cars = [];
+    this.oncoming = [];
+    this.parked.clear();
+  }
+
+  private spawnOncoming(s: number, k: number): void {
+    const L = this.layout!;
+    const u = L.oncomingLanes[k];
+    const truck = k === 0 && this.rng() < this.params.truckShare * 0.8;
+    const kind: CarKind = truck ? 'truck' : this.rng() > 0.8 ? 'van' : this.rng() > 0.5 ? 'hatch' : 'sedan';
+    const [lo, hi] = this.params.laneSpeeds[Math.min(k, this.params.laneSpeeds.length - 1)];
+    const v = (truck ? 85 : (lo + hi) / 2) / 3.6;
+    const o: Oncoming = { kind, visual: this.acquire(kind), s, u, v, lane: k, x: 0, z: 0, y: 0, h: 0, px: 0, pz: 0, py: 0, ph: 0 };
+    this.poseOncoming(o);
+    o.px = o.x; o.pz = o.z; o.py = o.y; o.ph = o.h;
+    this.oncoming.push(o);
+  }
+
+  private poseOncoming(o: Oncoming): void {
+    const p = this.road.toWorld(o.s, o.u, this.tmpP);
+    o.x = p.x;
+    o.z = p.z;
+    o.y = p.y;
+    o.h = p.h + Math.PI;
+  }
+
+  /** Oncoming carriageway, broken-down cars and cars joining from slip roads. */
+  private motorway(dt: number, sP: number): void {
+    const L = this.layout;
+    if (!L) return;
+    // Oncoming traffic: constant pace per lane, spawned far ahead, gone behind us.
+    for (let i = this.oncoming.length - 1; i >= 0; i--) {
+      const o = this.oncoming[i];
+      o.px = o.x; o.pz = o.z; o.py = o.y; o.ph = o.h;
+      o.s -= o.v * dt;
+      if (o.s < sP - 520 || o.s > sP + 1300 || o.s < this.road.startS + 5) {
+        this.release(o);
+        this.oncoming.splice(i, 1);
+        continue;
+      }
+      this.poseOncoming(o);
+    }
+    const want = (this.params.perKmPerLane * this.density * 1.7) / 1.4;
+    const lanesU = L.oncomingLanes;
+    for (let k = 0; k < lanesU.length; k++) {
+      if (this.rng() > 0.05) continue;
+      let n = 0;
+      let clear = true;
+      const s = sP + 1180 + this.rng() * 80;
+      for (const o of this.oncoming) {
+        if (o.lane !== k) continue;
+        n++;
+        if (Math.abs(o.s - s) < 45) clear = false;
+      }
+      if (n < want && clear && s < this.road.endS - 20) this.spawnOncoming(s, k);
+    }
+
+    // Broken-down cars on the hard shoulder, hazard lights on.
+    for (const b of L.breakdownsIn(sP - BEHIND, sP + AHEAD)) {
+      if (this.parked.has(b)) continue;
+      this.parked.add(b);
+      const c = this.spawn(b, 0);
+      c.state = 'parked';
+      c.parkedAt = b;
+      c.v = 0;
+      c.u = -(L.W + L.shR / 2 + 0.05);
+      this.poseFromRoad(c);
+      c.px = c.x; c.pz = c.z; c.py = c.y; c.ph = c.h;
+    }
+
+    // Cars joining from the entry slip road of a junction near us.
+    this.entryTimer -= dt;
+    const j = L.junctionNear(sP + 300) ?? L.junctionNear(sP);
+    if (j && this.entryTimer <= 0) {
+      const start = j.s + EXIT_TO + 2;
+      const busy = this.cars.some((c) => c.ramp && !c.ramp.exit && Math.abs(c.s - start) < 30);
+      if (start > sP - 150 && start < sP + 650 && !busy) {
+        const c = this.spawn(start, 0);
+        const q = L.entryAt(j, start)!;
+        c.state = 'ramp';
+        c.ramp = { j, exit: false };
+        c.v = 14;
+        c.u = q.u;
+        c.yOff = q.y;
+        this.poseFromRoad(c);
+        c.px = c.x; c.pz = c.z; c.py = c.y; c.ph = c.h;
+      }
+      this.entryTimer = 5 + this.rng() * 9;
+    }
+  }
+
+  /** Following a slip road: leaving towards the overpass, or joining and merging into lane 0. */
+  private stepRamp(c: TCar, dt: number, player: Player, pv: number): boolean {
+    const L = this.layout!;
+    const { j, exit } = c.ramp!;
+    let ahead = Infinity;
+    let aheadV = 0;
+    for (const o of this.cars) {
+      if (o === c || !o.ramp || o.ramp.j !== j || o.ramp.exit !== exit || o.s <= c.s) continue;
+      const g = o.s - c.s - (o.len + c.len) / 2;
+      if (g < ahead) {
+        ahead = g;
+        aheadV = o.v;
+      }
+    }
+    if (!exit && c.mergeT === 0) {
+      // The acceleration lane ends: wait there rather than run out of road.
+      const end = j.s + ENTRY_TO - 6 - c.s - c.len / 2;
+      if (end < ahead) {
+        ahead = end;
+        aheadV = 0;
+      }
+    }
+    const vT = exit ? 19 : Math.max(26, c.baseV0 * 0.95);
+    c.v = Math.max(0, c.v + idmAccel(c.v, vT, ahead, c.v - aheadV, c.idm) * dt);
+    const prevU = c.u;
+    c.s += c.v * dt;
+    const q = exit ? L.exitAt(j, c.s) : L.entryAt(j, c.s);
+    if (exit) {
+      // Gone past the end of the exit: off the map.
+      if (!q) return false;
+      c.u = lerp(this.laneU(0), q.u, smoothstep(0, 0.22, q.t));
+      c.yOff = q.y;
+      c.signal = q.t < 0.35 ? -1 : 0;
+    } else if (c.mergeT > 0) {
+      c.mergeT = Math.min(1, c.mergeT + dt / 2.6);
+      const accel = -(L.W + 1.5);
+      c.u = lerp(accel, this.laneU(0), smoothstep(0, 1, c.mergeT));
+      c.yOff = 0;
+      c.signal = c.mergeT < 0.8 ? 1 : 0;
+      if (c.mergeT >= 1) {
+        c.state = 'lane';
+        c.ramp = null;
+        c.lane = 0;
+        c.target = 0;
+        c.signal = 0;
+        c.v0 = c.baseV0;
+      }
+    } else if (q) {
+      c.u = q.u;
+      c.yOff = q.y;
+      if (q.t > 0.68) {
+        c.signal = 1;
+        if (this.safe(c, 0, player, pv)) c.mergeT = 0.001;
+      }
+    } else {
+      // Past the end without a gap (rare): squeeze in.
+      c.mergeT = 0.001;
+    }
+    c.yawOff = Math.atan2(c.u - prevU, Math.max(0.5, c.v * dt));
+    this.poseFromRoad(c);
+    c.visual.setBlinker(c.signal, c.signal !== 0 && Math.floor(this.time * 3) % 2 === 0);
+    return true;
   }
 
   /** Gap ahead/behind in lane band [u − half, u + half], including the player. */
@@ -253,6 +464,7 @@ export class Traffic {
     for (let i = this.cars.length - 1; i >= 0; i--) {
       const c = this.cars[i];
       if (c.s < sP - BEHIND - 40 || c.s > sP + AHEAD + 60 || c.s > this.road.endS - 5 || c.s < this.road.startS + 5) {
+        if (!Number.isNaN(c.parkedAt)) this.parked.delete(c.parkedAt);
         this.release(c);
         this.cars.splice(i, 1);
       }
@@ -260,7 +472,7 @@ export class Traffic {
     const target = (this.params.perKmPerLane * this.density * (AHEAD + BEHIND)) / 1000;
     for (let k = 0; k < lanes; k++) {
       let n = 0;
-      for (const c of this.cars) if (c.lane === k) n++;
+      for (const c of this.cars) if (c.lane === k && c.state !== 'parked' && !c.ramp) n++;
       if (n >= target || this.rng() > 0.08) continue;
       const laneV = (this.params.laneSpeeds[Math.min(k, this.params.laneSpeeds.length - 1)][0] + 5) / 3.6;
       const behind = laneV > pv + 3 && this.rng() < 0.5;
@@ -270,11 +482,21 @@ export class Traffic {
       if (g.ahead > 35 && g.behind > 35) this.spawn(s, k);
     }
 
-    for (const c of this.cars) {
+    this.motorway(dt, sP);
+
+    for (let i = this.cars.length - 1; i >= 0; i--) {
+      const c = this.cars[i];
       c.px = c.x; c.pz = c.z; c.py = c.y; c.ph = c.h;
       c.hitT += dt;
       if (c.state === 'free') this.stepFree(c, dt);
-      else this.stepLane(c, dt, player, pv, lanes);
+      else if (c.state === 'parked') c.visual.setHazard(Math.floor(this.time * 2.4) % 2 === 0);
+      else if (c.state === 'ramp') {
+        if (!this.stepRamp(c, dt, player, pv)) {
+          this.release(c);
+          this.cars.splice(i, 1);
+          continue;
+        }
+      } else this.stepLane(c, dt, player, pv, lanes);
       this.updateObb(c);
     }
 
@@ -305,6 +527,7 @@ export class Traffic {
       }
     } else {
       this.laneLogic(c, dt, g, player, pv, lanes);
+      this.considerExit(c);
     }
     this.poseFromRoad(c);
     const on = c.signal !== 0 && Math.floor(this.time * 3) % 2 === 0;
@@ -358,6 +581,28 @@ export class Traffic {
     c.signalT = 1.6;
   }
 
+  /** Some cars in lane 0 take the next exit: signal early, then follow the slip road. */
+  private considerExit(c: TCar): void {
+    const L = this.layout;
+    if (!L || c.lane !== 0 || c.target !== 0 || c.state !== 'lane') return;
+    const j = L.junctionNear(c.s);
+    if (!j) return;
+    const start = j.s - EXIT_FROM;
+    if (c.exitChecked !== j.s && c.s > start - 260 && c.s < start - 40) {
+      c.exitChecked = j.s;
+      c.exiting = this.rng() < 0.35;
+    }
+    if (!c.exiting || c.exitChecked !== j.s) return;
+    if (c.s < start) {
+      c.signal = c.s > start - 160 ? -1 : 0;
+      c.signalT = -1;
+      return;
+    }
+    c.state = 'ramp';
+    c.ramp = { j, exit: true };
+    c.exiting = false;
+  }
+
   private safe(c: TCar, lane: number, player: Player, pv: number): boolean {
     const g = this.gaps(c, c.s, this.laneU(lane), c.wid / 2 + 0.6, player, pv);
     return g.ahead > Math.max(25, c.v * 1.2) && g.behind > Math.max(20, (g.behindV - c.v) * 3 + 15);
@@ -371,7 +616,7 @@ export class Traffic {
     let vl = c.vx * lx + c.vz * lz;
     // Sliding tyres: strong lateral friction, gentle braking to a calmer pace.
     vl = approach(vl, 0, 7.5 * dt);
-    vf = approach(vf, c.baseV0 * 0.45, 3 * dt);
+    vf = approach(vf, Number.isNaN(c.parkedAt) ? c.baseV0 * 0.45 : 0, 3 * dt);
     c.vx = vf * fx + vl * lx;
     c.vz = vf * fz + vl * lz;
     c.w *= Math.exp(-2.2 * dt);
@@ -386,12 +631,12 @@ export class Traffic {
     c.y = pr.y;
     c.lane = this.laneOf(pr.u);
     this.railCollide(c, pr);
-    if (c.freeT > 1.3 && Math.abs(c.w) < 0.35 && Math.abs(vl) < 1.5) {
+    if (c.freeT > 1.3 && Math.abs(c.w) < 0.35 && Math.abs(vl) < 1.5 && Number.isNaN(c.parkedAt)) {
       // Glide back into the nearest lane and rejoin the traffic.
       c.state = 'recover';
       c.v = Math.max(3, vf * Math.cos(c.h - pr.h));
       c.v0 = Math.max(c.v, c.baseV0 * 0.5);
-      c.uFrom = clamp(pr.u, -this.railU + 1.2, this.railU - 1.2);
+      c.uFrom = clamp(pr.u, -this.railR + 1.2, this.railL - 1.2);
       c.u = c.uFrom;
       c.target = c.lane;
       c.laneT = 0;
@@ -407,14 +652,15 @@ export class Traffic {
       let worst = 0, wx = 0, wz = 0;
       for (let k = 0; k < 4; k++) {
         const cx = this.cs[k * 2], cz = this.cs[k * 2 + 1];
-        const pen = side * (pr.u + (cx - c.x) * ch - (cz - c.z) * sh) - this.railU;
+        const pen = side * (pr.u + (cx - c.x) * ch - (cz - c.z) * sh) - (side > 0 ? this.railL : this.railR);
         if (pen > worst) {
           worst = pen;
           wx = cx;
           wz = cz;
         }
       }
-      if (worst <= 0) continue;
+      if (worst <= 0 || worst > 2.5) continue;
+      if (side < 0 && this.layout?.railGap(pr.s)) continue;
       const nx = ch * side, nz = -sh * side;
       const b = this.toBody(c, this.bodyA);
       resolveContact(b, staticBody(wx + nx, wz + nz), wx, wz, nx, nz, 0.15, 0.3);
@@ -544,6 +790,9 @@ export class Traffic {
     for (const c of this.cars) {
       c.visual.setPose(lerp(c.px, c.x, alpha), lerp(c.py, c.y, alpha), lerp(c.pz, c.z, alpha), lerpAngle(c.ph, c.h, alpha));
     }
+    for (const o of this.oncoming) {
+      o.visual.setPose(lerp(o.px, o.x, alpha), lerp(o.py, o.y, alpha), lerp(o.pz, o.z, alpha), lerpAngle(o.ph, o.h, alpha));
+    }
   }
 
   /** Closest traffic distance (for audio pass-by). */
@@ -555,8 +804,10 @@ export class Traffic {
 
   dispose(): void {
     for (const c of this.cars) c.visual.dispose();
+    for (const o of this.oncoming) o.visual.dispose();
     for (const list of this.pool.values()) for (const v of list) v.dispose();
     this.cars = [];
+    this.oncoming = [];
     this.pool.clear();
     this.group.clear();
   }

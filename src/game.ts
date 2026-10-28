@@ -21,6 +21,7 @@ import { Player } from './vehicle/player';
 import { raceHour } from './world/circuit';
 import { CIRCUITS, type CircuitData } from './world/circuitData';
 import { formatLap, LapTimer } from './world/lapTimer';
+import { computeRacingLine, RacingLineView, type RacingLine } from './world/racingLine';
 import { Rain } from './world/rain';
 import { Sky } from './world/sky';
 import { World } from './world/world';
@@ -37,6 +38,8 @@ interface Session {
   driftScore: number;
   circuit: CircuitData | null;
   lap: LapTimer | null;
+  /** Ideal line for this circuit and car (null on the endless road). */
+  line: RacingLine | null;
   /** Arc length at the previous step (lap timing). */
   prevS: number;
 }
@@ -54,6 +57,7 @@ export class Game {
    * warm fill over the whole scene, off on the endless road.
    */
   private flood = new THREE.HemisphereLight(0xfff1dc, 0x6e6a62, 0);
+  private lineView = new RacingLineView();
   private input = new Input();
   private audio = new AudioEngine();
   private settings: Settings;
@@ -89,7 +93,7 @@ export class Game {
     this.cam.view = this.settings.view;
     this.sky = new Sky(this.scene);
     this.scene.add(this.rain.group);
-    this.scene.add(this.flood);
+    this.scene.add(this.flood, this.lineView.mesh);
     this.headlight.position.set(0, 0.9, 1.8);
     this.headlight.target.position.set(0, -0.4, 25);
 
@@ -159,6 +163,7 @@ export class Game {
     let traffic: Traffic | null = null;
     if (mode.traffic && !circuit) {
       traffic = new Traffic(world.road, mode.traffic, this.carMats, world.seed);
+      traffic.setLayout(world.highway?.layout ?? null);
       traffic.density = this.settings.traffic;
       traffic.populate(world.spawnS);
       this.scene.add(traffic.group);
@@ -166,7 +171,8 @@ export class Game {
     this.scene.add(world.group, player.visual.root, skids.mesh, smoke.points);
     player.visual.root.add(this.headlight, this.headlight.target);
     const lap = circuit ? new LapTimer(world.road.lapLength, loadBestLap(circuit.id, mode.id)) : null;
-    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS };
+    const line = circuit ? computeRacingLine(world.road, mode.car) : null;
+    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS, line };
     this.cam.snap();
     player.render(1);
   }
@@ -420,6 +426,7 @@ export class Game {
     // An F1 has no headlights (only its red rear light): it relies on the floodlights.
     this.headlight.intensity = s.mode.car.style === 'f1' ? 0 : this.sky.night * 650;
     this.flood.intensity = s.circuit ? this.sky.night * 1.5 : 0;
+    this.lineView.update(s.world.road, s.line, this.state === 'menu' ? 'off' : this.settings.racingLine, s.player.proj.s, Math.max(0, ph.vx));
     this.fogTint.copy(this.sky.fog.color).lerp(new THREE.Color(0xe6e2dc), 0.6);
     s.smoke.setColor(this.fogTint);
 
@@ -447,7 +454,8 @@ export class Game {
       (x, z) => terrain.heightAt(x, z),
       this.state === 'menu',
     );
-    this.rain.update(dt, this.cam.camera.position, this.cam.velocity, this.settings.weather === 'rain');
+    // No rain falls inside a tunnel.
+    this.rain.update(dt, this.cam.camera.position, this.cam.velocity, this.settings.weather === 'rain' && !s.world.covered(pr.s));
 
     const slide = Math.max(...ph.wheels.map((w) => w.slide));
     this.audio.update(dt, {
@@ -457,6 +465,7 @@ export class Game {
       slide,
       cylinders: s.mode.car.engine.sound.cylinders,
       brightness: s.mode.car.engine.sound.brightness,
+      bank: s.mode.id,
       active: this.state === 'drive',
     });
 

@@ -8,7 +8,7 @@ A zen 3D driving game in the browser: an endless, procedurally generated road, w
 
 You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suzuka, Interlagos…) with any of the three cars. Just pick the track in the menu. On a circuit, a lap timer is shown.
 
-TypeScript, Vite and Three.js only. Models, textures and sounds are generated in code, with no external assets.
+TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised.
 
 ## Commands
 
@@ -48,7 +48,7 @@ In the top right, a small map aligned with the direction of travel shows the roa
 
 ## Settings (Esc)
 
-Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap.
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap.
 
 Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
 
@@ -96,6 +96,18 @@ These figures are checked by `tests/vehicle.test.ts`.
 - **Response** (`src/traffic/impulse.ts`): a normal impulse with rotation and restitution, then tangential Coulomb friction. Linear and angular momentum are conserved (tested). Cars that are hit become free bodies that slide and spin, then ease back into a lane and rejoin the flow. The bodywork dents locally, the camera shakes slightly and a dull thud plays. Guardrails are contacts against a fixed wall.
 - **Near misses**: passing within 0.8 m sideways, without contact, is counted.
 
+## Motorway (highway mode)
+
+`src/world/highway.ts` turns the endless highway into a proper motorway, laid out deterministically from the seed in 1 km blocks:
+
+- **Cross-section**: hard shoulder on the right only, a narrow verge on the left, a central reservation with a concrete barrier and double-armed lamps, and the **opposite carriageway** with its own traffic coming the other way.
+- **Twin-tube tunnels** (about one block in four, 300 to 720 m): tiled walls, ceiling lights, a concrete head wall at each portal and a hill over the top whose slopes come down beside the road in front of the portals. No rain falls inside.
+- **Overpasses** crossing both carriageways on piers, with their approach roads on embankments.
+- **Junctions**: a blue sign 700 m before the exit, 300/200/100 m countdown markers, a deceleration lane, then an exit slip road that climbs to the overpass and an entry slip road that comes down to an acceleration lane. Cars in lane 0 sometimes signal and leave; others join from the slip road, signal and merge when there is a gap (IDM gap check). The barrier opens where slip roads leave or join, so you can take the exit too.
+- **Roadside life**: orange emergency phones every 2 km and, now and then, a broken-down car on the hard shoulder with its hazard lights flashing.
+
+The ground is shaped through a hook in the terrain (`Terrain.shape`): flat under the opposite carriageway, embankments under the raised slip roads and the overpass approaches.
+
 ## Procedural world
 
 - **Road** (`src/world/road.ts`): the curvature κ(s) is a smoothed noise of the arc length, with a dead zone that creates straights. The heading is the integral of the curvature, which gives a sequence of clothoid-like arcs. A slight restoring force on the heading keeps the road from turning back on itself. Elevation follows a gentle noise. Everything is deterministic for a given seed, and the samples are indexed in a spatial grid for world → road projections.
@@ -130,6 +142,15 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 - **Street circuits** (Monaco, Singapore, Baku, Jeddah, Las Vegas): kerbs only in corners tighter than 45 m radius, plain-coloured advertising boards (no brands) on the barriers, and semi-transparent catch fences on posts, leaning towards the track at the top.
 - **Banked corners**: Hugenholtz (19°) and Arie Luyendyk (18°) at Zandvoort, and the oval turn at Indianapolis (9°). The track, terrain and car follow the banking. In the physics, gravity pulls down the banking, and tyre load increases when turning into the slope (a·tanθ): you go faster than on the flat, which the tests check.
 
+- **Racing line** (`src/world/racingLine.ts`, "Racing line" setting: off, corners only, or full):
+  - **The line** has minimum curvature: each point is moved to where the bend through its neighbours is most even (bi-Laplacian target (−P[i−2k] + 4P[i−k] + 4P[i+k] − P[i+2k]) / 6, from far neighbours to near ones). It stays inside the track, minus half the car and a margin (40 cm, 90 cm along barriers). So it swings wide before a corner, clips the apex and runs wide again. A first version flattened lengths instead of curvature: that is the shortest path, which hugs every inside and made hairpins impossible to take.
+  - **The speed profile** combines three limits:
+    - tyre grip, with downforce and some μ lost as the load rises;
+    - the steering lock, which shrinks with speed in the car model (that is what limits quick chicanes; hairpins tighter than full lock are taken by rotating the car on its tyres);
+    - how fast the lateral load can change (v³·|dκ/ds| ≤ 60 m/s³, for S-bends).
+    A forward pass then limits it by power and traction, and a backward pass by braking.
+  - **Margin**: the targets are 95 % of the computed limit. A bot following the line with the game's physics and default driving aid stays on track at Monaco, Monza, Silverstone and Spa at 95 %, but runs wide here and there at 100 %. Monaco's Loews hairpin comes out at about 45 km/h (about 48 in reality).
+  - **The markers** are dashes every 6 m over the 190 m ahead of the car. Their colour compares your speed with the target: green, you can keep the pace; yellow, lift; red, brake now (the deceleration needed exceeds 55 % of what the brakes can give). In "corners only" mode, the dashes are hidden on the straights.
 - **Night on circuits**: every circuit has street lights, switched on at dusk, and warm overall lighting that rises with the night, like the floodlights of night races (Singapore has about 1,500). The F1 car has no headlights, like the real ones, which never had any: only its red rear light. Road cars keep theirs.
 - **Race time**: with the slow cycle, a circuit starts at its Grand Prix start time (3 pm in Europe, 5:12 pm in Abu Dhabi, 8:30 pm for night races). A fixed hour chosen in the settings is respected.
 

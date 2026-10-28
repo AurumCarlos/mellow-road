@@ -8,6 +8,8 @@ export interface RoadParams {
   lanes: number;
   /** Width of the paved/gravel shoulder on each side. */
   shoulder: number;
+  /** Shoulder on the left side when it differs (motorway: hard shoulder right, narrow verge left). */
+  shoulderLeft?: number;
   /** Peak curvature (1/m). 1/curvAmp is the tightest radius. */
   curvAmp: number;
   /** Wavelength (m) of the curvature noise. */

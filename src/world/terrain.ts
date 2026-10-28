@@ -18,6 +18,13 @@ export class Terrain {
   sea: ((x: number, z: number) => boolean | null) | null = null;
   /** Distance to the road centreline of the last query (Infinity if far). */
   lastDist = Infinity;
+  /**
+   * Extra shaping in road coordinates (motorway: oncoming carriageway, slip
+   * road embankments, overpass approaches), applied after the road blend.
+   */
+  shape: ((p: RoadProjection, v: number) => number) | null = null;
+  /** How much further than the usual blend band the road still shapes the ground. */
+  extraReach = 0;
 
   constructor(
     private road: RoadPath,
@@ -75,7 +82,8 @@ export class Terrain {
     const hw = this.road.halfWidth;
     const y = p.y + this.road.bank(p.s) * Math.max(-hw, Math.min(hw, p.u));
     // Circuits sit the ground a little lower: steep, winding sections need margin for the terrain's triangles.
-    return lerp(y - (this.road.loop ? 0.8 : 0.3), base, t);
+    const v = lerp(y - (this.road.loop ? 0.8 : 0.3), base, t);
+    return this.shape ? this.shape(p, v) : v;
   }
 
   /** Single query using the road's spatial grid. */
@@ -84,7 +92,7 @@ export class Terrain {
       const m = this.margin;
       return this.heightFrom(x, z, this.road.samplesInBox(x - m, z - m, x + m, z + m, this.near));
     }
-    return this.blend(x, z, this.road.nearest(x, z, this.flatWidth + BLEND, this.proj));
+    return this.blend(x, z, this.road.nearest(x, z, this.flatWidth + BLEND + this.extraReach, this.proj));
   }
 
   /**
@@ -93,7 +101,7 @@ export class Terrain {
    */
   heightFrom(x: number, z: number, candidates: number[]): number {
     let bestI = -1;
-    let best = (this.flatWidth + BLEND + 4) ** 2;
+    let best = (this.flatWidth + BLEND + 4 + this.extraReach) ** 2;
     const road = this.road;
     for (let k = 0; k < candidates.length; k++) {
       const i = candidates[k];
@@ -134,7 +142,7 @@ export class Terrain {
   }
 
   get margin(): number {
-    return this.flatWidth + BLEND + 4;
+    return this.flatWidth + BLEND + 4 + this.extraReach;
   }
 
   /** Spacing of the rendered terrain grid (tile size / resolution); 0 = unknown. */

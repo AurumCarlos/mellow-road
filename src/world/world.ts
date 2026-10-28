@@ -5,6 +5,7 @@ import { buildLap, circuitRoad } from './circuit';
 import { buildCircuitDecor } from './circuitDecor';
 import { buildCity, loadCity, loadedCity, seaTest, type CityData } from './cityScenery';
 import type { CircuitData } from './circuitData';
+import { Highway } from './highway';
 import { DS, RoadPath } from './road';
 import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadMaterials } from './roadMesh';
 import { buildTile, createPropGeometries, TILE, type PropGeometries, type SceneryMaterials, type Tile } from './scenery';
@@ -42,6 +43,8 @@ export class World {
   /** Real city around a street circuit, loaded on demand. */
   private city: { group: THREE.Group; dispose(): void } | null = null;
   private disposed = false;
+  /** Motorway furniture and layout (endless highway only). */
+  readonly highway: Highway | null = null;
 
   constructor(
     readonly mode: ModeConfig,
@@ -63,6 +66,14 @@ export class World {
     };
     this.props = createPropGeometries();
     this.road.ensure(3000);
+    if (!this.road.loop && this.road.params.markings === 'highway') {
+      const hw = new Highway(this.road, this.terrain, this.seed, { surface: this.roadMats.surface, lamp: this.roadMats.lamp, ground: this.sceneryMats.ground }, quality.shadows);
+      this.highway = hw;
+      this.terrain.shape = (p, v) => hw.layout.shape(p, v);
+      // The overpass approaches reach ~150 m from the centreline.
+      this.terrain.extraReach = 80;
+      this.group.add(hw.group);
+    }
     if (this.road.loop) {
       for (let c = 0; c < Math.ceil(this.road.loop.n / CHUNK_SAMPLES); c++) {
         const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side));
@@ -150,11 +161,17 @@ export class World {
     }
     for (let c = c0; c <= c1; c++) {
       if (!this.chunks.has(c)) {
-        const chunk = buildRoadChunk(this.road, c, this.roadMats);
+        const chunk = buildRoadChunk(this.road, c, this.roadMats, undefined, this.highway?.layout.hooks());
         this.chunks.set(c, chunk);
         this.group.add(chunk.group);
       }
     }
+    this.highway?.stream(c0, c1);
+  }
+
+  /** True under a roof (motorway tunnel): no rain, darker. */
+  covered(s: number): boolean {
+    return this.highway?.inTunnel(s) ?? false;
   }
 
   private updateTiles(fx: number, fz: number, budget: number): void {
@@ -227,6 +244,7 @@ export class World {
     for (const t of this.tiles.values()) t.dispose();
     this.decor?.dispose();
     this.city?.dispose();
+    this.highway?.dispose();
     this.disposed = true;
     this.chunks.clear();
     this.tiles.clear();

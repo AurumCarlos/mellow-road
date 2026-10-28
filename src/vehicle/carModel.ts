@@ -17,7 +17,7 @@ interface Dims {
 export const KIND_DIMS: Record<CarKind, Dims> = {
   sedan: { length: 4.6, width: 1.82, front: 1.08, rear: -1.62, track: 1.55, wheelR: 0.32, wheelW: 0.24 },
   drift: { length: 4.4, width: 1.78, front: 1.56, rear: -1.04, track: 1.55, wheelR: 0.32, wheelW: 0.26 },
-  f1: { length: 5.6, width: 2.0, front: 1.95, rear: -1.65, track: 1.6, wheelR: 0.33, wheelW: 0.4 },
+  f1: { length: 5.6, width: 2.0, front: 1.95, rear: -1.65, track: 1.6, wheelR: 0.36, wheelW: 0.4 },
   hatch: { length: 4.0, width: 1.75, front: 1.0, rear: -1.5, track: 1.5, wheelR: 0.3, wheelW: 0.22 },
   van: { length: 4.9, width: 1.95, front: 1.2, rear: -1.9, track: 1.65, wheelR: 0.34, wheelW: 0.25 },
   truck: { length: 13, width: 2.5, front: 4.9, rear: -5.4, track: 2.0, wheelR: 0.5, wheelW: 0.4 },
@@ -505,6 +505,11 @@ export class CarVisual {
       w.spin.rotation.x = spins[k] ?? 0;
       w.steer.position.y = this.dims.wheelR + (drops?.[k] ?? 0);
     }
+  }
+
+  /** Hazard lights: both sides flash together. */
+  setHazard(on: boolean): void {
+    for (const list of this.blinkers) for (const m of list) m.visible = on;
   }
 
   /** side: -1 right, 0 off, 1 left. `on` toggles the flash phase. */

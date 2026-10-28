@@ -15,6 +15,7 @@ export const highway: ModeConfig = {
     width: 14.4,
     lanes: 4,
     shoulder: 3,
+    shoulderLeft: 1,
     curvAmp: 1 / 900,
     curvScale: 1500,
     curvOctaves: 2,
@@ -24,7 +25,8 @@ export const highway: ModeConfig = {
     elevScale: 900,
     kerbs: false,
     rails: true,
-    lamps: true,
+    // Lamps, signs and the rest of the motorway furniture come from world/highway.ts.
+    lamps: false,
     markings: 'highway',
     hillAmp: 22,
     hillScale: 260,
