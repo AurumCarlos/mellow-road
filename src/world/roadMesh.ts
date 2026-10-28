@@ -1,0 +1,267 @@
+import * as THREE from 'three';
+import { hash1 } from '../core/rng';
+import { GeomBuilder } from './geom';
+import { DS, type RoadPath } from './road';
+
+/** Samples per road chunk (100 m). */
+export const CHUNK_SAMPLES = 50;
+
+interface Strip {
+  u0: number;
+  u1: number;
+  dy: number;
+  color: (i: number) => number | THREE.Color;
+}
+
+const WHITE = 0xe9e6dc;
+const RED = 0xc8392f;
+const RUNOFF = 0x6a6c6e;
+const DARK = 0x1c1c1e;
+const STONE = 0xb2aa9a;
+
+function buildProfile(road: RoadPath): Strip[] {
+  const p = road.params;
+  const W = p.width / 2;
+  const seed = road.seed;
+  const asphaltA = new THREE.Color(p.colors.asphalt);
+  const asphaltB = asphaltA.clone().multiplyScalar(1.08);
+  const asphalt = (i: number) => (hash1(seed, i >> 2) > 0.5 ? asphaltA : asphaltB);
+  const shoulder = () => p.colors.shoulder;
+  const strips: Strip[] = [];
+  const add = (u0: number, u1: number, color: Strip['color'], dy = 0) => strips.push({ u0, u1, dy, color });
+
+  let edge = W;
+  if (p.markings === 'f1') {
+    add(-W, -W + 0.35, () => WHITE);
+    add(-W + 0.35, W - 0.35, asphalt);
+    add(W - 0.35, W, () => WHITE);
+  } else if (p.markings === 'country') {
+    add(-W, -W + 0.3, asphalt);
+    add(-W + 0.3, -W + 0.45, () => WHITE);
+    add(-W + 0.45, -0.07, asphalt);
+    add(-0.07, 0.07, (i) => (i % 6 < 2 ? WHITE : asphalt(i)));
+    add(0.07, W - 0.45, asphalt);
+    add(W - 0.45, W - 0.3, () => WHITE);
+    add(W - 0.3, W, asphalt);
+  } else {
+    const lw = p.width / p.lanes;
+    add(-W, -W + 0.25, asphalt);
+    add(-W + 0.25, -W + 0.5, () => WHITE);
+    let u = -W + 0.5;
+    for (let k = 1; k < p.lanes; k++) {
+      const c = -W + k * lw;
+      add(u, c - 0.08, asphalt);
+      add(c - 0.08, c + 0.08, (i) => (i % 6 < 2 ? WHITE : asphalt(i)));
+      u = c + 0.08;
+    }
+    add(u, W - 0.5, asphalt);
+    add(W - 0.5, W - 0.25, () => WHITE);
+    add(W - 0.25, W, asphalt);
+  }
+  if (p.kerbs) {
+    // Circuits only paint kerbs through corners; the straights keep a plain run-off strip.
+    const kerb = (i: number) => (!road.isCorner(i) ? RUNOFF : ((i >> 1) & 1) === 0 ? RED : WHITE);
+    add(W, W + 1.2, kerb, 0.05);
+    add(-W - 1.2, -W, kerb, 0.05);
+    edge += 1.2;
+  }
+  add(edge, edge + p.shoulder, shoulder, -0.02);
+  add(-edge - p.shoulder, -edge, shoulder, -0.02);
+  return strips;
+}
+
+export interface RoadChunk {
+  index: number;
+  group: THREE.Group;
+  dispose(): void;
+}
+
+export interface RoadMaterials {
+  surface: THREE.Material;
+  lamp: THREE.Material;
+  /** See-through catch fences above the barriers of street circuits. */
+  fence: THREE.Material;
+}
+
+/** Advertising boards on the barriers: plain colours, no brands. */
+const BOARDS = [0xf2f2ef, 0x1d3b6e, 0xc8102e, 0x0a6e4f, 0xf2c200, 0x1b1b1d, 0x6b2a5e, 0x2a8fc4];
+
+/**
+ * Builds the mesh for samples [c·50, c·50 + 50]. Vertices are expressed
+ * relative to the chunk's first sample so they stay small (the matrix carries
+ * the large world offset in double precision on the CPU).
+ */
+/**
+ * @param skirtDepth how far the skirt on each side of sample i drops (2 m by
+ * default; circuits drop it to the ground so raised sections read as walls).
+ */
+export function buildRoadChunk(road: RoadPath, c: number, mats: RoadMaterials, skirtDepth: (i: number, side: 1 | -1) => number = () => 2): RoadChunk {
+  const i0 = c * CHUNK_SAMPLES;
+  const i1 = i0 + CHUNK_SAMPLES;
+  const ox = road.x(i0);
+  const oy = road.y(i0);
+  const oz = road.z(i0);
+  const p = road.params;
+  const strips = buildProfile(road);
+  const g = new GeomBuilder();
+  const lamps = new GeomBuilder();
+  const fence = new GeomBuilder();
+
+  const pt = (i: number, u: number, dy: number): number[] => {
+    const h = road.h(i);
+    if (road.loop) {
+      // Real hairpins are tighter than the paved width: keep the inner edge from folding over.
+      const k = road.curvature(i * DS);
+      if (k * u > 0.85) u = 0.85 / k;
+    }
+    const bank = road.loop ? road.loop.bank[i % road.loop.n] * u : 0;
+    return [road.x(i) + Math.cos(h) * u - ox, road.y(i) + bank + dy - oy, road.z(i) - Math.sin(h) * u - oz];
+  };
+  const at = (s: number, u: number, dy: number): number[] => {
+    const q = road.toWorld(s, u);
+    return [q.x - ox, q.y + dy - oy, q.z - oz];
+  };
+
+  let uMin = 0;
+  let uMax = 0;
+  for (const s of strips) {
+    uMin = Math.min(uMin, s.u0);
+    uMax = Math.max(uMax, s.u1);
+  }
+  const railU = p.width / 2 + p.shoulder - 0.4;
+  const depthL: number[] = [];
+  const depthR: number[] = [];
+  for (let i = i0; i <= i1; i++) {
+    depthL.push(skirtDepth(i, 1));
+    depthR.push(skirtDepth(i, -1));
+  }
+
+  for (let i = i0; i < i1; i++) {
+    for (const s of strips) {
+      g.quad(pt(i, s.u0, s.dy), pt(i, s.u1, s.dy), pt(i + 1, s.u0, s.dy), pt(i + 1, s.u1, s.dy), s.color(i));
+    }
+    // Skirts hide the seam between road and terrain.
+    const skirt = 0x4a4a46;
+    const dl0 = depthL[i - i0], dl1 = depthL[i - i0 + 1], dr0 = depthR[i - i0], dr1 = depthR[i - i0 + 1];
+    // Tall skirts are retaining walls: light stone rather than the dark asphalt edge.
+    const wall = (d: number) => (d > 3 ? STONE : skirt);
+    g.quad(pt(i, uMax, -0.02), pt(i, uMax + 1, -dl0), pt(i + 1, uMax, -0.02), pt(i + 1, uMax + 1, -dl1), wall(Math.max(dl0, dl1)));
+    g.quad(pt(i, uMin - 1, -dr0), pt(i, uMin, -0.02), pt(i + 1, uMin - 1, -dr1), pt(i + 1, uMin, -0.02), wall(Math.max(dr0, dr1)));
+
+    if (road.loop) {
+      // Underside of bridges, seen when driving below.
+      if (road.otherBelow(road.x(i), road.z(i), i, road.y(i) - 3)) g.quad(pt(i, uMax + 1, -2), pt(i, uMin - 1, -2), pt(i + 1, uMax + 1, -2), pt(i + 1, uMin - 1, -2), skirt);
+      if (i % road.loop.n === 0) {
+        // Chequered start/finish line: two rows of squares across the track.
+        const cells = Math.round(p.width / 1.1);
+        const cw = p.width / cells;
+        for (let r = 0; r < 2; r++) {
+          for (let c = 0; c < cells; c++) {
+            const s0 = i * DS - 1.1 + r * 1.1;
+            const u0 = -p.width / 2 + c * cw;
+            g.quad(at(s0, u0, 0.03), at(s0, u0 + cw, 0.03), at(s0 + 1.1, u0, 0.03), at(s0 + 1.1, u0 + cw, 0.03), (r + c) % 2 ? DARK : WHITE);
+          }
+        }
+      }
+    }
+
+    if (p.rails) {
+      const metal = 0xa9adb0;
+      for (const side of [1, -1]) {
+        const u = side * railU;
+        const b0 = pt(i, u, 0.5), t0 = pt(i, u, 0.82), b1 = pt(i + 1, u, 0.5), t1 = pt(i + 1, u, 0.82);
+        g.quad(b0, t0, b1, t1, metal);
+        g.quad(t0, b0, t1, b1, metal);
+        if (road.loop) {
+          // Boards on the track side of the barrier, in 16 m blocks of one colour with a white top line.
+          const ub = u - side * 0.06;
+          const col = BOARDS[Math.floor(hash1(road.seed + side, Math.floor(i / 8)) * BOARDS.length)];
+          const top = col === BOARDS[0] ? 0xc8102e : 0xf2f2ef;
+          const B0 = pt(i, ub, 0.05), B1 = pt(i + 1, ub, 0.05), M0 = pt(i, ub, 0.85), M1 = pt(i + 1, ub, 0.85), T0 = pt(i, ub, 1), T1 = pt(i + 1, ub, 1);
+          // Bottom-first faces −u: towards the track on the left barrier.
+          if (side > 0) {
+            g.quad(B0, M0, B1, M1, col);
+            g.quad(M0, T0, M1, T1, top);
+          } else {
+            g.quad(M0, B0, M1, B1, col);
+            g.quad(T0, M0, T1, M1, top);
+          }
+          // Catch fence: posts every 6 m, mesh up to 3.8 m, then leaning 0.8 m over the track.
+          const uf = u + side * 0.15;
+          const lean = u - side * 0.65;
+          fence.quad(pt(i, uf, 1), pt(i, uf, 3.8), pt(i + 1, uf, 1), pt(i + 1, uf, 3.8), 0x2c3034);
+          fence.quad(pt(i, uf, 3.8), pt(i, lean, 4.5), pt(i + 1, uf, 3.8), pt(i + 1, lean, 4.5), 0x2c3034);
+          if (i % 3 === 0) {
+            const q = pt(i, uf, 2.3);
+            g.box(q[0], q[1], q[2], 0.12, 4.6, 0.12, 0x55595d);
+          }
+        }
+        if (i % 2 === 0) {
+          const ds = 0.12 / DS;
+          const pb0 = pt(i, u + side * 0.05, 0), pt0 = pt(i, u + side * 0.05, 0.6);
+          const hN = road.h(i);
+          const fx = Math.sin(hN) * DS * ds, fz = Math.cos(hN) * DS * ds;
+          const pb1 = [pb0[0] + fx, pb0[1], pb0[2] + fz], pt1 = [pt0[0] + fx, pt0[1], pt0[2] + fz];
+          g.quad(pb0, pt0, pb1, pt1, 0x6d7073);
+          g.quad(pt0, pb0, pt1, pb1, 0x6d7073);
+        }
+      }
+    }
+
+    if (p.lamps && i % 25 === 0) {
+      const u = railU + 1.2;
+      const base = pt(i, u, 0);
+      const h = road.h(i);
+      const lx = Math.cos(h), lz = -Math.sin(h);
+      const pole = 0x8a8f94;
+      g.box(base[0], base[1] + 4.5, base[2], 0.22, 9, 0.22, pole);
+      g.box(base[0] - lx * 1.4, base[1] + 9, base[2] - lz * 1.4, Math.abs(lx) * 2.8 + 0.15, 0.15, Math.abs(lz) * 2.8 + 0.15, pole);
+      lamps.box(base[0] - lx * 2.6, base[1] + 8.85, base[2] - lz * 2.6, 0.7, 0.18, 0.7, 0xfff1c8);
+    }
+
+    if (p.lamps && p.markings === 'highway' && i % 500 === 250) {
+      // Blank gantry-style sign on the right side.
+      const u = -railU - 1.5;
+      const base = pt(i, u, 0);
+      const h = road.h(i);
+      const lx = Math.cos(h), lz = -Math.sin(h);
+      for (const off of [-1.8, 1.8]) {
+        g.box(base[0] + lx * off, base[1] + 2, base[2] + lz * off, 0.15, 4, 0.15, 0x8a8f94);
+      }
+      const w = 4.4;
+      const a = [base[0] - lx * w / 2, base[1] + 2.6, base[2] - lz * w / 2];
+      const b = [base[0] + lx * w / 2, base[1] + 2.6, base[2] + lz * w / 2];
+      const a2 = [a[0], a[1] + 2.2, a[2]];
+      const b2 = [b[0], b[1] + 2.2, b[2]];
+      g.quad(a, a2, b, b2, 0x2f6b46);
+      g.quad(a2, a, b2, b, 0x2f6b46);
+    }
+  }
+
+  const group = new THREE.Group();
+  group.position.set(ox, oy, oz);
+  const geo = g.build();
+  const mesh = new THREE.Mesh(geo, mats.surface);
+  mesh.receiveShadow = true;
+  group.add(mesh);
+  let lampGeo: THREE.BufferGeometry | null = null;
+  if (!lamps.empty) {
+    lampGeo = lamps.build();
+    group.add(new THREE.Mesh(lampGeo, mats.lamp));
+  }
+  let fenceGeo: THREE.BufferGeometry | null = null;
+  if (!fence.empty) {
+    fenceGeo = fence.build();
+    group.add(new THREE.Mesh(fenceGeo, mats.fence));
+  }
+  group.updateMatrixWorld(true);
+  return {
+    index: c,
+    group,
+    dispose() {
+      geo.dispose();
+      lampGeo?.dispose();
+      fenceGeo?.dispose();
+    },
+  };
+}

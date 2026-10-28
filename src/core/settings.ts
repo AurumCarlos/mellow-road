@@ -1,0 +1,112 @@
+import type { ModeId } from '../modes/types';
+import type { CamView } from '../vehicle/chaseCamera';
+import type { Weather } from '../world/sky';
+
+export type Quality = 'low' | 'medium' | 'high';
+
+export interface Settings {
+  seed: string;
+  timeMode: 'cycle' | 'fixed';
+  /** Hour of day 0..24 (start hour when cycling). */
+  hour: number;
+  /** 0..1 extra fog. */
+  fog: number;
+  weather: Weather;
+  /** Traffic density multiplier 0..2. */
+  traffic: number;
+  /** Driving aid strength 0..1 (assisted steering, stability, drift throttle). */
+  assist: number;
+  abs: boolean;
+  autoGear: boolean;
+  /** Master volume 0..1. */
+  volume: number;
+  music: boolean;
+  quality: Quality;
+  view: CamView;
+  /** Near-miss and distance counters. */
+  showStats: boolean;
+  showDriftScore: boolean;
+  /** Small map of the road just ahead, top right. */
+  showMinimap: boolean;
+  lastMode: ModeId;
+  /** Circuit id, or '' for the endless procedural road. */
+  track: string;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  seed: 'mellow',
+  timeMode: 'cycle',
+  hour: 17.2,
+  fog: 0.15,
+  weather: 'clear',
+  traffic: 1,
+  assist: 0.7,
+  abs: true,
+  autoGear: true,
+  volume: 0.7,
+  music: true,
+  quality: 'medium',
+  view: 'chase',
+  showStats: false,
+  showDriftScore: false,
+  showMinimap: true,
+  lastMode: 'highway',
+  track: '',
+};
+
+const KEY = 'route-douce-settings-v1';
+
+/** Reads settings, falling back to defaults when storage is unavailable or corrupt. */
+export function loadSettings(): Settings {
+  try {
+    const raw = window.localStorage.getItem(KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<Settings>;
+    const out = { ...DEFAULT_SETTINGS };
+    for (const k of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
+      if (parsed[k] !== undefined && typeof parsed[k] === typeof DEFAULT_SETTINGS[k]) (out as Record<string, unknown>)[k] = parsed[k];
+    }
+    return out;
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+/** Returns false when the settings could not be persisted. */
+export function saveSettings(s: Settings): boolean {
+  try {
+    window.localStorage.setItem(KEY, JSON.stringify(s));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const QUALITY_PRESETS: Record<Quality, { viewDist: number; tileRes: number; treeScale: number; shadows: boolean; shadowSize: number; pixelRatio: number }> = {
+  low: { viewDist: 480, tileRes: 24, treeScale: 0.5, shadows: false, shadowSize: 0, pixelRatio: 0.85 },
+  medium: { viewDist: 700, tileRes: 36, treeScale: 0.8, shadows: true, shadowSize: 1024, pixelRatio: 1.25 },
+  high: { viewDist: 950, tileRes: 48, treeScale: 1, shadows: true, shadowSize: 2048, pixelRatio: 2 },
+};
+
+const LAPS_KEY = 'route-douce-laps-v1';
+
+/** Best lap (s) for a circuit and car, or null. */
+export function loadBestLap(track: string, mode: ModeId): number | null {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(LAPS_KEY) ?? '{}') as Record<string, number>;
+    const t = all[`${track}:${mode}`];
+    return typeof t === 'number' && t > 0 ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBestLap(track: string, mode: ModeId, t: number): void {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(LAPS_KEY) ?? '{}') as Record<string, number>;
+    all[`${track}:${mode}`] = t;
+    window.localStorage.setItem(LAPS_KEY, JSON.stringify(all));
+  } catch {
+    // Storage unavailable: the record just lasts for this session.
+  }
+}

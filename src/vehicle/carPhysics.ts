@@ -1,0 +1,555 @@
+import { approach, clamp, damp, G, lerp, smoothstep } from '../core/math';
+import type { CarParams } from '../modes/types';
+import { Gearbox, torqueAt } from './gearbox';
+import { combinedSlip, effectiveMu, peakSlipAngle, type TyreForce } from './tyre';
+
+export interface Controls {
+  /** -1 (left) .. 1 (right) */
+  steer: number;
+  throttle: number;
+  brake: number;
+  handbrake: number;
+}
+
+export interface Assists {
+  abs: boolean;
+  autoGear: boolean;
+  /**
+   * 0..1 driving aid (keyboard / gamepad friendly): steering aims at the
+   * front tyres' best slip angle relative to the direction of travel and
+   * self-aligns, a stability torque damps runaway slides, and in drift mode
+   * the throttle asks for rear wheelspin instead of raw torque.
+   */
+  help: number;
+}
+
+export interface WheelInfo {
+  fz: number;
+  /** Relaxed slip angle (rad). */
+  slipAngle: number;
+  /** Longitudinal slip ratio: > 0 spinning, −1 locked. */
+  slipRatio: number;
+  /** 0 = gripping, > 0 past the friction peak (sliding, spinning, locked). */
+  slide: number;
+  locked: boolean;
+  /** Wheel angular velocity (rad/s). */
+  omega: number;
+  /** World position of the contact patch (x, z). */
+  wx: number;
+  wz: number;
+  /** Rolling angle for rendering. */
+  spin: number;
+}
+
+const RHO = 1.225;
+/** Minimum speed used as slip denominator (avoids the singularity at rest). */
+const SLIP_V_MIN = 3;
+const RPM_PER_RADS = 60 / (2 * Math.PI);
+
+/**
+ * Planar 4-wheel vehicle model with spinning wheels and a sprung body.
+ *
+ * Chassis state lives in the body frame: vx forward, vy left, r yaw rate
+ * (positive = turning left). Each step:
+ *  1. wheel loads = static share + suspension spring/damper/anti-roll-bar
+ *     forces (the body heaves, pitches and rolls, so load transfer builds up
+ *     over time instead of instantly);
+ *  2. slip angles are low-pass filtered by the tyre relaxation length;
+ *  3. wheel spin: each axle's wheel speeds are advanced with an implicit
+ *     (linearised backward Euler) step, including engine/drive torque, the
+ *     differential coupling and the tyre reaction; brakes then clamp the
+ *     speed towards zero, which is how wheels lock;
+ *  4. tyre forces from the slip ratio and slip angle (combined slip), summed
+ *     into Fx, Fy and the yaw moment Mz;
+ *  5. chassis integration with semi-implicit Euler in the rotating frame
+ *     (v̇x = Fx/m + vy·r, v̇y = Fy/m − vx·r), then the suspension.
+ */
+export class CarPhysics {
+  /** Extra counter-steer lock, as a multiple of the front axle's velocity angle. */
+  static counterGain = 1.15;
+  /** Body slip range (rad) over which the extra counter-steer lock fades in. */
+  static counterGate: [number, number] = [0.1, 0.25];
+  x = 0;
+  z = 0;
+  heading = 0;
+  vx = 0;
+  vy = 0;
+  r = 0;
+  steer = 0;
+  rpm = 0;
+  /** Filtered body accelerations (m/s², for HUD and camera). */
+  axF = 0;
+  ayF = 0;
+  /** Sprung body: heave (m, up), pitch (rad, nose down), roll (rad, leaning right). */
+  heave = 0;
+  pitch = 0;
+  roll = 0;
+  private heaveV = 0;
+  private pitchV = 0;
+  private rollV = 0;
+  /** Road slope dy/ds and vertical curvature d²y/ds² along the heading, set each step. */
+  slope = 0;
+  vertCurv = 0;
+  /** Cross slope dy/dy_left under the car (banked corners), positive when its left side is higher. */
+  bank = 0;
+  /** Per-wheel surface grip multiplier and extra rolling resistance. */
+  readonly grip = [1, 1, 1, 1];
+  readonly drag = [0, 0, 0, 0];
+  readonly wheels: WheelInfo[];
+  readonly gearbox: Gearbox;
+  throttleOut = 0;
+  /** Traction-control torque factor (1 = no intervention). */
+  tcGain = 1;
+  private wx: number[];
+  private wy: number[];
+  private staticFz: number[];
+  private ks: number[];
+  private kd: number[];
+  private kArb: [number, number];
+  private iPitch: number;
+  private iRoll: number;
+  private absGain = [1, 1, 1, 1];
+  private axleShare: [number, number];
+  private ax = 0;
+  private ay = 0;
+  private prevBeta = 0;
+  // Per-step scratch
+  private vl = [0, 0, 0, 0];
+  private vt = [0, 0, 0, 0];
+  private fmax = [0, 0, 0, 0];
+  private alpha = [0, 0, 0, 0];
+  private load = [0, 0, 0, 0];
+  private tf: TyreForce = { fx: 0, fy: 0, rho: 0 };
+
+  constructor(readonly p: CarParams) {
+    const a = p.cgToFront;
+    const L = p.wheelbase;
+    const b = L - a;
+    const t = p.track / 2;
+    const m = p.mass;
+    this.wx = [a, a, -b, -b];
+    this.wy = [t, -t, t, -t];
+    this.wheels = this.wx.map(() => ({ fz: 0, slipAngle: 0, slipRatio: 0, slide: 0, locked: false, omega: 0, wx: 0, wz: 0, spin: 0 }));
+    this.axleShare = p.drive === 'rwd' ? [0, 1] : p.drive === 'fwd' ? [1, 0] : [0.4, 0.6];
+    this.gearbox = new Gearbox(p);
+    this.rpm = p.engine.idleRpm;
+
+    // Suspension: corner springs from ride frequency, dampers from damping ratio.
+    const cornerMass = [(m * b) / L / 2, (m * b) / L / 2, (m * a) / L / 2, (m * a) / L / 2];
+    this.staticFz = cornerMass.map((cm) => cm * G);
+    const s = p.suspension;
+    this.ks = cornerMass.map((cm, k) => cm * (2 * Math.PI * (k < 2 ? s.freqFront : s.freqRear)) ** 2);
+    this.kd = cornerMass.map((cm, k) => 2 * s.damping * Math.sqrt(this.ks[k] * cm));
+    // Anti-roll bars sized so total roll stiffness gives rollPerG, split by rollDistFront.
+    // Axle roll stiffness = track² · (k_spring/2 + k_arb).
+    const kRollTotal = (m * p.cgHeight * G) / Math.max(0.05, (p.rollPerG * Math.PI) / 180);
+    const t2 = p.track * p.track;
+    this.kArb = [
+      Math.max(0, (kRollTotal * p.rollDistFront) / t2 - this.ks[0] / 2),
+      Math.max(0, (kRollTotal * (1 - p.rollDistFront)) / t2 - this.ks[2] / 2),
+    ];
+    this.iPitch = 0.2 * m * L * L;
+    this.iRoll = 0.15 * m * p.track * p.track;
+  }
+
+  get speed(): number {
+    return Math.hypot(this.vx, this.vy);
+  }
+
+  /** Body slip angle β (rad): angle between heading and velocity. */
+  get slipAngle(): number {
+    return this.speed < 1 ? 0 : Math.atan2(this.vy, Math.abs(this.vx));
+  }
+
+  /** World-frame velocity. */
+  get velX(): number {
+    return this.vx * Math.sin(this.heading) + this.vy * Math.cos(this.heading);
+  }
+  get velZ(): number {
+    return this.vx * Math.cos(this.heading) - this.vy * Math.sin(this.heading);
+  }
+
+  setWorldVelocity(vx: number, vz: number): void {
+    const s = Math.sin(this.heading);
+    const c = Math.cos(this.heading);
+    this.vx = vx * s + vz * c;
+    this.vy = vx * c - vz * s;
+  }
+
+  /** Steering lock available at the current speed. */
+  steerLock(): number {
+    const p = this.p;
+    const k = Math.abs(this.vx) / p.steerSpeedRef;
+    return Math.max(p.minSteer, p.maxSteer / (1 + k * k));
+  }
+
+  /** Average surface speed (ω·r) of the driven wheels. */
+  private drivenSpeed(): number {
+    const w = this.wheels;
+    const [f, r] = this.axleShare;
+    const front = (w[0].omega + w[1].omega) / 2;
+    const rear = (w[2].omega + w[3].omega) / 2;
+    return (front * f + rear * r) * this.p.wheelRadius;
+  }
+
+  /** Longitudinal tyre force of wheel k if it spun at omega (uses this step's scratch). */
+  private tyreFx(k: number, omega: number): number {
+    const vl = this.vl[k];
+    const kappa = (omega * this.p.wheelRadius - vl) / Math.max(Math.abs(vl), SLIP_V_MIN);
+    return combinedSlip(kappa, this.alpha[k], this.fmax[k], k < 2 ? this.p.front : this.p.rear, this.tf).fx;
+  }
+
+  /**
+   * Advances both wheels of an axle (indices i, j = left, right) by one
+   * implicit step. Linearising the tyre force around the current speed,
+   * Fx(ω + Δω) ≈ Fx + J·Δω, backward Euler gives a 2×2 linear system with the
+   * differential coupling c·(ωL − ωR). This stays stable even though the
+   * tyre is very stiff relative to the tiny wheel inertia.
+   */
+  private solveAxle(i: number, j: number, torque: number, inertia: number, dt: number, driven: boolean): void {
+    const p = this.p;
+    const R = p.wheelRadius;
+    const wi = this.wheels[i];
+    const wj = this.wheels[j];
+    const eps = 0.05;
+    const fi = this.tyreFx(i, wi.omega);
+    const fj = this.tyreFx(j, wj.omega);
+    const ji = Math.max(0, (this.tyreFx(i, wi.omega + eps) - fi) / eps) * R;
+    const jj = Math.max(0, (this.tyreFx(j, wj.omega + eps) - fj) / eps) * R;
+    const di = inertia / dt + ji;
+    const dj = inertia / dt + jj;
+    const ri = torque / 2 - fi * R;
+    const rj = torque / 2 - fj * R;
+    const diff = driven ? p.diff : { type: 'open' as const, preload: 0, ratio: 0 };
+    let c = diff.type === 'locked' ? 2e4 : diff.type === 'lsd' ? 400 : 0;
+    const slipW = wi.omega - wj.omega;
+    let dwi: number;
+    let dwj: number;
+    if (c > 0) {
+      // [di + c, −c; −c, dj + c] · [Δi, Δj] = [ri − c·slip, rj + c·slip]
+      const a11 = di + c, a12 = -c, a22 = dj + c;
+      const b1 = ri - c * slipW;
+      const b2 = rj + c * slipW;
+      const det = a11 * a22 - a12 * a12;
+      dwi = (b1 * a22 - a12 * b2) / det;
+      dwj = (a11 * b2 - a12 * b1) / det;
+      const coupling = c * (wi.omega + dwi - (wj.omega + dwj));
+      const cap = diff.type === 'lsd' ? diff.preload + diff.ratio * Math.abs(torque) : Infinity;
+      if (Math.abs(coupling) > cap) {
+        // Clutch pack slipping: it transfers its maximum torque, no more.
+        const tc = Math.sign(coupling) * cap;
+        c = 0;
+        dwi = (ri - tc) / di;
+        dwj = (rj + tc) / dj;
+      }
+    } else {
+      dwi = ri / di;
+      dwj = rj / dj;
+    }
+    wi.omega += dwi;
+    wj.omega += dwj;
+  }
+
+  step(dt: number, c: Controls, assists: Assists): void {
+    const p = this.p;
+    const m = p.mass;
+    const a = p.cgToFront;
+    const R = p.wheelRadius;
+    const v = this.speed;
+    const gb = this.gearbox;
+
+    gb.update(dt, this.drivenSpeed(), c.throttle, c.brake, assists.autoGear, this.vx);
+    let throttle = c.throttle;
+    let brake = c.brake;
+    if (gb.gear < 0) {
+      // In reverse the pedals swap, like most driving games.
+      throttle = c.brake;
+      brake = c.throttle;
+    }
+    // Moving backwards in a forward gear (or vice versa): throttle also brakes.
+    if (gb.gear > 0 && this.vx < -1 && throttle > 0) brake = Math.max(brake, throttle);
+
+    // --- Steering -------------------------------------------------------
+    // Angle at which the front axle would roll exactly along its velocity.
+    const align = this.vx > 2 ? Math.atan2(this.vy + a * this.r, this.vx) : 0;
+    // The speed-dependent lock calms inputs *into* a corner; steering towards
+    // the direction of travel (counter-steer) may go as far as needed to
+    // catch a slide, like a real driver would.
+    const lock = this.steerLock();
+    const want = -c.steer;
+    const counter = want * align > 0 ? Math.abs(align) * CarPhysics.counterGain * smoothstep(CarPhysics.counterGate[0], CarPhysics.counterGate[1], Math.abs(this.slipAngle)) : 0;
+    const geometric = want * (lock + counter);
+    // Assisted steering (the approach of gamepad assists such as AC Advanced
+    // Gamepad Assist): the input asks for a front slip angle, measured from
+    // the front axle's direction of travel, up to just below the tyre's peak.
+    // With no input the wheels self-align with the travel direction, like the
+    // caster of a real car, which counter-steers a slide automatically. The
+    // front tyres can never be overloaded, whatever the speed or the input.
+    const help = clamp(assists.help, 0, 1);
+    const slipSteer = align + want * peakSlipAngle(p.front) * 0.95;
+    const blend = help * smoothstep(3, 9, this.vx);
+    let target = lerp(geometric, slipSteer, blend);
+    target = clamp(target, -p.maxSteer, p.maxSteer);
+    this.steer = approach(this.steer, target, p.steerRate * dt);
+
+    // --- Wheel loads from the suspension -------------------------------------
+    const dF = this.suspensionForces();
+    for (let k = 0; k < 4; k++) this.load[k] = Math.max(0, this.staticFz[k] + dF[k]);
+
+    // --- Per-wheel kinematics, relaxed slip angle -----------------------------
+    const sh = Math.sin(this.heading);
+    const ch = Math.cos(this.heading);
+    for (let k = 0; k < 4; k++) {
+      const front = k < 2;
+      const tyre = front ? p.front : p.rear;
+      const d = front ? this.steer : 0;
+      const cs = Math.cos(d);
+      const sn = Math.sin(d);
+      const vxw = this.vx - this.r * this.wy[k];
+      const vyw = this.vy + this.r * this.wx[k];
+      const vl = vxw * cs + vyw * sn;
+      const vt = -vxw * sn + vyw * cs;
+      this.vl[k] = vl;
+      this.vt[k] = vt;
+      const target = Math.atan2(vt, Math.max(Math.abs(vl), SLIP_V_MIN));
+      // Relaxation: lateral slip builds over a distance σ rolled. The 10 m/s
+      // floor keeps it from lagging (and oscillating) at walking pace.
+      const kRel = 1 - Math.exp((-dt * (Math.abs(vl) + 10)) / tyre.relax);
+      this.alpha[k] += (target - this.alpha[k]) * kRel;
+      const load = Math.max(1, this.load[k]);
+      this.fmax[k] = effectiveMu(tyre, load) * this.grip[k] * load;
+    }
+
+    // --- Engine --------------------------------------------------------------
+    const e = p.engine;
+    const ratio = gb.ratio;
+    const wheelRpm = (Math.abs(this.drivenSpeed()) / R) * Math.abs(ratio) * RPM_PER_RADS;
+    // Clutch slip at low speed lets the engine rev above the wheels.
+    const launch = e.idleRpm + throttle * (e.redlineRpm * 0.45 - e.idleRpm);
+    const clutch = smoothstep(0, 1, wheelRpm / launch);
+    const rpm = Math.max(e.idleRpm, wheelRpm, Math.min(launch, e.redlineRpm) * (1 - clutch) + wheelRpm * clutch);
+    this.rpm = damp(this.rpm, Math.min(rpm, e.redlineRpm * 1.02), 18, dt);
+    let torque = 0;
+    if (!gb.shifting) {
+      if (throttle > 0.02 && wheelRpm < e.redlineRpm) torque = torqueAt(e.torqueCurve, this.rpm) * throttle * this.tcGain;
+      else if (throttle <= 0.02) torque = -e.engineBrake * Math.min(1, wheelRpm / e.redlineRpm);
+    }
+    this.throttleOut = gb.shifting ? 0 : throttle;
+    const wheelTorque = torque * ratio * p.drivetrainEff;
+    // The engine's inertia, seen through the gearing, slows wheelspin in low gears.
+    const reflected = gb.shifting ? 0 : (p.engineInertia * ratio * ratio * clutch) / 2;
+
+    // --- Wheel spin ----------------------------------------------------------
+    for (let axle = 0; axle < 2; axle++) {
+      const share = this.axleShare[axle];
+      const i = axle * 2;
+      this.solveAxle(i, i + 1, wheelTorque * share, p.wheelInertia + reflected * share, dt, share > 0);
+    }
+    // Brakes and handbrake clamp the wheel speed towards zero: if the torque
+    // they can remove this step exceeds the spin, the wheel locks.
+    for (let k = 0; k < 4; k++) {
+      const front = k < 2;
+      const w = this.wheels[k];
+      let tb = ((brake * p.brakeForce * (front ? p.brakeBias : 1 - p.brakeBias)) / 2) * R * this.absGain[k];
+      if (!front && c.handbrake > 0.5) tb += (p.handbrakeForce / 2) * R;
+      const share = this.axleShare[front ? 0 : 1];
+      const dw = (tb * dt) / (p.wheelInertia + reflected * share);
+      w.omega = Math.abs(w.omega) <= dw ? 0 : w.omega - Math.sign(w.omega) * dw;
+    }
+
+    // --- Tyre forces -----------------------------------------------------------
+    let fxSum = 0;
+    let fySum = 0;
+    let mz = 0;
+    let drivenSlip = 0;
+    for (let k = 0; k < 4; k++) {
+      const front = k < 2;
+      const tyre = front ? p.front : p.rear;
+      const w = this.wheels[k];
+      const vl = this.vl[k];
+      const kappa = (w.omega * R - vl) / Math.max(Math.abs(vl), SLIP_V_MIN);
+      const f = combinedSlip(kappa, this.alpha[k], this.fmax[k], tyre, this.tf);
+      const fx = f.fx - clamp(vl / 0.5, -1, 1) * (p.rollingRes + this.drag[k]) * this.load[k];
+      const fy = f.fy;
+      const d = front ? this.steer : 0;
+      const cs = Math.cos(d);
+      const sn = Math.sin(d);
+      const fxb = fx * cs - fy * sn;
+      const fyb = fx * sn + fy * cs;
+      fxSum += fxb;
+      fySum += fyb;
+      mz += this.wx[k] * fyb - this.wy[k] * fxb;
+
+      // ABS: release a wheel heading for lock, reapply when it rolls again.
+      if (assists.abs && kappa < -tyre.kappaPeak * 1.4 && Math.abs(vl) > 2) this.absGain[k] = Math.max(0.1, this.absGain[k] - 30 * dt);
+      else this.absGain[k] = assists.abs ? Math.min(1, this.absGain[k] + 7 * dt) : 1;
+      if (this.axleShare[front ? 0 : 1] > 0 && wheelTorque * Math.sign(gb.ratio) > 0) drivenSlip = Math.max(drivenSlip, kappa * Math.sign(gb.ratio));
+
+      w.fz = this.load[k];
+      w.slipAngle = this.alpha[k];
+      w.slipRatio = kappa;
+      w.locked = w.omega === 0 && Math.abs(vl) > 0.5;
+      w.slide = clamp((f.rho - 1) * Math.min(1, v / 4), 0, 2);
+      w.wx = this.x + sh * this.wx[k] + ch * this.wy[k];
+      w.wz = this.z + ch * this.wx[k] - sh * this.wy[k];
+      w.spin += w.omega * dt;
+    }
+    // Traction control trims engine torque when the driven wheels spin past the peak.
+    const drivenTyre = this.axleShare[1] > 0 ? p.rear : p.front;
+    // Traction control aims at the peak slip. The drift aid instead lets the
+    // throttle choose how much wheelspin you want (more throttle, more angle),
+    // so a pinned key gives a usable slide rather than a tyre fire.
+    let slipTarget = p.tractionControl ? drivenTyre.kappaPeak * 1.25 : Infinity;
+    if (p.assist.driftThrottle && help > 0) slipTarget = Math.min(slipTarget, lerp(3, 0.1 + 0.3 * throttle, help));
+    if (drivenSlip > slipTarget) this.tcGain = Math.max(0.15, this.tcGain - 12 * dt);
+    else this.tcGain = Math.min(1, this.tcGain + 4 * dt);
+
+    // Stability aid: a yaw moment that resists the body slip growing past the
+    // mode's comfortable angle (and damps how fast it grows on the way there),
+    // like the stability assist of rally and drift games. It never fights a
+    // slide that is already recovering faster than the aid would.
+    const beta = this.slipAngle;
+    const betaRate = (beta - this.prevBeta) / dt;
+    this.prevBeta = beta;
+    if (help > 0 && v > 5) {
+      const st = p.assist;
+      const excess = beta - clamp(beta, -st.slipAngle, st.slipAngle);
+      const growing = betaRate * Math.sign(beta) > 0 ? 1 : 0;
+      const damping = st.damping * betaRate * growing * smoothstep(st.slipAngle * 0.4, st.slipAngle, Math.abs(beta));
+      mz += p.inertia * help * (st.stiffness * excess + damping);
+    }
+
+    // --- Aero, slope -----------------------------------------------------
+    const kd = 0.5 * RHO * p.dragArea * v;
+    fxSum -= kd * this.vx + m * G * this.slope;
+    fySum -= kd * this.vy;
+    // Banking: gravity pulls towards the low side.
+    fySum -= m * G * this.bank;
+
+    // --- Chassis integration (body frame, semi-implicit) -------------------
+    this.ax = fxSum / m;
+    this.ay = fySum / m;
+    this.vx += (this.ax + this.vy * this.r) * dt;
+    this.vy += (this.ay - this.vx * this.r) * dt;
+    this.r += (mz / p.inertia) * dt;
+
+    // Hold still when stopped with brakes on (avoids creeping).
+    const holding = (brake > 0.3 || c.handbrake > 0.5) && throttle < 0.05;
+    if (this.speed < 0.4 && (holding || (throttle < 0.05 && Math.abs(this.slope) < 0.05 && this.speed < 0.15))) {
+      this.vx *= 0.8;
+      this.vy *= 0.8;
+      this.r *= 0.8;
+      for (const w of this.wheels) w.omega *= 0.8;
+    }
+
+    this.heading += this.r * dt;
+    const s2 = Math.sin(this.heading);
+    const c2 = Math.cos(this.heading);
+    this.x += (this.vx * s2 + this.vy * c2) * dt;
+    this.z += (this.vx * c2 - this.vy * s2) * dt;
+
+    this.axF = damp(this.axF, this.ax, 10, dt);
+    this.ayF = damp(this.ayF, this.ay, 10, dt);
+    this.integrateBody(dt, dF, 0.5 * RHO * v * v * p.liftArea, v);
+  }
+
+  /** Spring + damper + anti-roll bar force at each corner (relative to static load). */
+  private suspensionForces(): number[] {
+    const f = [0, 0, 0, 0];
+    const comp = [0, 0, 0, 0];
+    for (let k = 0; k < 4; k++) {
+      // Compression: heave up extends, nose-down pitch compresses the front,
+      // leaning right compresses the right side (y < 0).
+      comp[k] = -this.heave + this.wx[k] * this.pitch - this.wy[k] * this.roll;
+      const rate = -this.heaveV + this.wx[k] * this.pitchV - this.wy[k] * this.rollV;
+      f[k] = this.ks[k] * comp[k] + this.kd[k] * rate;
+    }
+    for (let axle = 0; axle < 2; axle++) {
+      const i = axle * 2;
+      const bar = this.kArb[axle] * (comp[i] - comp[i + 1]);
+      f[i] += bar;
+      f[i + 1] -= bar;
+    }
+    // A wheel cannot pull the ground: clamp at zero total load.
+    for (let k = 0; k < 4; k++) f[k] = Math.max(-this.staticFz[k], f[k]);
+    return f;
+  }
+
+  /**
+   * Body dynamics. Accelerating, braking and cornering create pitch and roll
+   * moments (m·a·h about the ground); the springs push back. Downforce and
+   * the extra normal acceleration of crests/dips (v²·κ_v) load the springs.
+   */
+  private integrateBody(dt: number, dF: number[], down: number, v: number): void {
+    const p = this.p;
+    const m = p.mass;
+    const a = p.cgToFront;
+    const b = p.wheelbase - a;
+    const h = p.cgHeight;
+    let sumF = 0;
+    let pitchM = 0;
+    let rollM = 0;
+    for (let k = 0; k < 4; k++) {
+      sumF += dF[k];
+      pitchM -= dF[k] * this.wx[k];
+      rollM += dF[k] * this.wy[k];
+    }
+    // Dip (κ_v > 0) presses the car down, crest lightens it (never below −0.9 g).
+    // Cornering into a banked turn also presses the car onto the track (a·tanθ).
+    const normal = Math.max(-0.9 * G, v * v * this.vertCurv + Math.max(0, -this.ay * this.bank));
+    const downF = down * p.aeroBalance;
+    const downR = down * (1 - p.aeroBalance);
+    const heaveA = (sumF - down - m * normal) / m;
+    const pitchA = (-m * this.ax * h + pitchM + downF * a - downR * b) / this.iPitch;
+    const rollA = (m * this.ay * h + rollM) / this.iRoll;
+    this.heaveV += heaveA * dt;
+    this.pitchV += pitchA * dt;
+    this.rollV += rollA * dt;
+    this.heave += this.heaveV * dt;
+    this.pitch += this.pitchV * dt;
+    this.roll += this.rollV * dt;
+    // Bump stops.
+    const lim = (val: number, max: number, vel: number): [number, number] => (Math.abs(val) > max ? [Math.sign(val) * max, 0] : [val, vel]);
+    [this.heave, this.heaveV] = lim(this.heave, 0.12, this.heaveV);
+    [this.pitch, this.pitchV] = lim(this.pitch, 0.1, this.pitchV);
+    [this.roll, this.rollV] = lim(this.roll, 0.14, this.rollV);
+  }
+
+  /**
+   * Applies a world-space impulse (N·s) at world point (px, pz). Planar
+   * convention: offset ρ, torque = ρz·Jx − ρx·Jz (positive = yaw left).
+   */
+  applyImpulse(jx: number, jz: number, px: number, pz: number): void {
+    const vx = this.velX + jx / this.p.mass;
+    const vz = this.velZ + jz / this.p.mass;
+    this.setWorldVelocity(vx, vz);
+    const rx = px - this.x;
+    const rz = pz - this.z;
+    this.r += (rz * jx - rx * jz) / this.p.inertia;
+  }
+
+  /** Velocity of a world point attached to the car. */
+  pointVelocity(px: number, pz: number): [number, number] {
+    const rx = px - this.x;
+    const rz = pz - this.z;
+    return [this.velX + this.r * rz, this.velZ - this.r * rx];
+  }
+
+  reset(x: number, z: number, heading: number, speed: number): void {
+    this.x = x;
+    this.z = z;
+    this.heading = heading;
+    this.vx = speed;
+    this.vy = 0;
+    this.r = 0;
+    this.steer = 0;
+    this.axF = this.ayF = this.ax = this.ay = 0;
+    this.heave = this.pitch = this.roll = 0;
+    this.heaveV = this.pitchV = this.rollV = 0;
+    this.alpha.fill(0);
+    this.absGain.fill(1);
+    this.prevBeta = 0;
+    this.tcGain = 1;
+    for (const w of this.wheels) w.omega = speed / this.p.wheelRadius;
+  }
+}

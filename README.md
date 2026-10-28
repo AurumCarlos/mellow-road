@@ -1,0 +1,162 @@
+# Mellow Road
+
+A zen 3D driving game in the browser: an endless, procedurally generated road, with no timer and no game over. Three modes on the same engine:
+
+- **Highway**: four lanes, AI traffic, realistic road-car physics, collisions.
+- **F1**: aero downforce, lots of grip, around 330 km/h, a winding track with kerbs.
+- **Drift**: rear-wheel drive, tight forest bends, long controlled slides.
+
+You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suzuka, Interlagos…) with any of the three cars. Just pick the track in the menu. On a circuit, a lap timer is shown.
+
+TypeScript, Vite and Three.js only. Models, textures and sounds are generated in code, with no external assets.
+
+## Commands
+
+```bash
+npm install
+npm run dev      # runs the game at http://localhost:5173
+npm run build    # type-checks, then builds dist/
+npm run preview  # serves the build
+npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road)
+npm run lint
+```
+
+## Controls
+
+| Action | Keyboard | Gamepad |
+| --- | --- | --- |
+| Throttle / brake | ↑ / ↓ or W / S | RT / LT (or right stick up / down) |
+| Steer | ← / → or A / D | left stick (analogue) or D-pad |
+| Handbrake | Space | A or X |
+| Chase / cockpit camera | C | Y |
+| Ease back onto the road | R | B |
+| Gear up / down (manual gearbox) | E / Q | RB / LB |
+| Hide the HUD | H | Back / View |
+| Settings | Esc | Start / Menu |
+
+The gamepad also drives the menu and the settings. The D-pad or left stick moves the selection, left/right adjusts a slider or a list, A confirms. In the settings, B or Start closes them. The menu shows which gamepad is detected; the browser only sees it once one of its buttons has been pressed.
+
+Keys map to physical positions: on an AZERTY keyboard, you drive with Z/Q/S/D.
+
+With the automatic gearbox, holding the brake at a standstill selects reverse, and the pedals swap while reverse is engaged. On a touch screen, drag a finger on the left half to steer; the gas, brake and handbrake buttons are on the right.
+
+Sound starts on the first click, key press or gamepad button. Some browsers require a click or a key press to allow sound.
+
+## Minimap
+
+In the top right, a small map aligned with the direction of travel shows the road about 40 m behind and 150 to 450 m ahead depending on speed. It fades out towards its edges. The line ahead of the car is tinted by how much braking is needed to reach each point at its cornering speed (grip limit, aero included): white if it's fine, amber if you need to brake, red if you need to brake hard. It hides with the rest of the HUD (H or Back) or from the settings.
+
+## Settings (Esc)
+
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap.
+
+Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
+
+## Physics model
+
+The simulation runs at a fixed 120 Hz step (two 240 Hz sub-steps for the player's car) with an accumulator. Rendering interpolates between the last two states.
+
+**Vehicle** (`src/vehicle/carPhysics.ts`): a planar 4-wheel model in the car's frame (longitudinal speed, lateral speed, yaw rate), integrated with semi-implicit Euler in the rotating frame. Each wheel has its own spin rate, and the body is sprung. At each step:
+
+1. **Suspension and loads**: the body has three motions (heave, pitch, roll), with a spring and damper per wheel set by a natural frequency, plus an anti-roll bar per axle. Acceleration, braking and cornering create m·a·h moments that the springs take up: load transfer builds over a few tenths of a second instead of being instant, and that delay is what creates the pendulum effect in a lane change. The bars are sized to give the desired roll (degrees per g) and front/rear split. Aero downforce compresses the springs. In a dip the car is pressed down, over a crest it goes light: the road's vertical curvature adds v²·κ to the felt gravity (+46 % load in a 200 m radius dip at 108 km/h, −46 % over a crest).
+2. **Tyres** (`src/vehicle/tyre.ts`): a simplified Pacejka formula. Grip μ drops with load. The slip angle is filtered by a **relaxation length**, the time the tyre takes to build its force. **Combined slip** uses the similarity method: the slip ratio κ (wheel spinning or locking) and the slip angle α are each divided by their peak value, and the length of that vector goes through the lateral curve. A spinning wheel therefore naturally loses its lateral grip, and pure cornering follows the lateral curve exactly. In a full slide, the force points against the true slip velocity, without dropping below a sliding-friction floor: a locked wheel brakes in a straight line whatever the steering angle.
+3. **Wheel spin and differential**: each wheel's speed is advanced by an implicit step (backward Euler linearised around the tyre force), which stays stable despite a tiny wheel inertia against the tyre stiffness. The two wheels of an axle are solved together with the differential coupling: open (the unloaded wheel spins up), clutch-type limited-slip (transfer capped at preload + ratio × torque) or locked. Engine inertia, reflected to the wheels through the gearing, slows wheelspin in the low gears. The brakes pull wheel speed towards zero: when their torque exceeds what the tyre can return, the wheel locks.
+4. **Aids**: ABS releases a wheel that starts to lock, then reapplies, which produces a natural cycle. Traction control (F1, highway) cuts engine torque when the driven wheels exceed their optimal slip. The **Driving aid** setting (70 % by default, multiplied by 0.6 on the highway, 1 in F1 and 1.3 in drift) drives three aids designed for keyboard and gamepad, inspired by [AC Advanced Gamepad Assist](https://github.com/adam10603/AC-Advanced-Gamepad-Assist) and the stability aids of rally and drift games:
+   - *target slip angle steering*: the input asks for a front-tyre slip angle, measured from the front axle's direction of travel, up to 95 % of their peak. With no input, the wheels line up with the path, like the caster of a real car, which counter-steers on its own. The front can no longer be overloaded, whatever the speed;
+   - *stability*: a yaw torque slows the growth of the slip angle and pulls it back beyond a mode-specific angle (about 5° in F1, 7° on the highway, 37° in drift);
+   - *drift throttle*: in drift, the throttle sets a target rear slip ratio (0.1 to 0.4) instead of releasing all the torque. Full throttle on a keyboard gives a usable slide, not wheels smoking on the spot.
+
+   An aid at 0 gives the raw physics. It is still drivable by an expert with analogue inputs (tested), but very demanding on a keyboard.
+5. **Engine and gearbox** (`src/vehicle/gearbox.ts`): torque by rpm, rpm computed from the driven wheels (it shoots up when they spin), a clutch that slips at take-off, a cut during shifts, engine braking, kick-down. A minimum delay between two automatic shifts keeps the gearbox from hunting during wheelspin. Reverse is chosen from the car's actual speed, not the wheels', so that locked wheels don't engage it.
+6. **Aero**: drag ½ρ·Cd·A·v², rolling resistance, road slope.
+   **Ground contact**: each wheel reads the ground height beneath it. On the road, that's the road's slope and camber; off the road, it's the exact facets of the displayed terrain mesh, not the smoothed surface used to compute the hills. The chassis and wheels take the tilt of the plane through the four contact points, and that plane's slope feeds gravity in the physics. Each wheel moves up or down to touch its own point, and the body adds its roll, pitch and suspension heave on top. The tilt is smoothed over about 80 ms so it doesn't jump at facet edges.
+7. **Steering**: the steering angle decreases with speed (proportional to 1/(1+(v/v_ref)²)) to calm steering into the corner. Counter-steer, on the other hand, can go up to the angle of the path as soon as the car really slides, as a driver catching a slide would. Keyboard inputs ramp up gradually and return to centre faster.
+
+Each mode's parameters are in `src/modes/{highway,f1,drift}.ts`.
+
+- **Highway**: 1400 kg, 2.7 m wheelbase, front-wheel drive, 60 % of the weight on the front and front-biased roll stiffness, hence natural understeer. The rear tyre loses grip past its peak more sharply than the front. At 180 km/h, a sharp uncorrected left-right flick makes the rear let go into a spin. With a quick counter-steer (0.2 s reaction), the same manoeuvre at 165 km/h reaches about 30° of slide and then recovers. At 90 km/h, it stays under 6° of slip, and a calm lane change at 180 km/h stays under 1°. Brakes are 82 % on the front: without ABS, the front wheels lock and the car goes straight on; with ABS, it keeps turning while braking.
+- **F1**: 800 kg, Cl·A of 4.2. At 250 km/h, downforce almost doubles the load on the tyres: about 3.2 g against 2 g at 100 km/h. Traction control holds rear slip around 0.08 at launch, against 1 without it, and the car accelerates harder.
+- **Drift**: 480 N·m rear-wheel drive, **40 % front / 60 % rear weight distribution** like a rear-engined car, rear tyres with less grip and a progressive drop past the peak. The overhanging rear mass creates a pendulum effect: lifting off mid-corner, the centrifugal force on the heavy rear wins and the car pivots (about 80° of slip without aid, against 17° with a 52/48 split). The same weight loads the driven wheels and helps drive out of the slide. The limited-slip differential keeps both rear wheels together; at full throttle from a standstill, they spin (slip ratio of 1.6) and the revs shoot up. The tests hold a slide always above 30° for more than 8 seconds, without dropping below 45 km/h.
+
+These figures are checked by `tests/vehicle.test.ts`.
+
+`tests/assists.test.ts` runs a **simulated keyboard driver** (`tests/bot.ts`) on the real roads of each mode: all-or-nothing keys, the same ramps as the game, braking only for corners it sees coming, late reactions. On three road seeds, with the default aid:
+
+| Mode | Scenario | No aid | With aid |
+| --- | --- | --- | --- |
+| F1 | 1 minute entering corners 50 % too fast | 2 to 3 spins | 0 spins, max slip 7 to 11° |
+| Drift | 1 minute at full throttle, a tug of handbrake at corner entry | 15 to 17 spins | 0 spins, 43 to 50 s of sliding |
+| Highway | sharp flick at 90 / 150 / 180 / 200 km/h | spins from 180 | progressive slide of 6 / 9 / 14 / 17° |
+
+## Traffic and collisions (highway mode)
+
+- **IDM** (`src/traffic/idm.ts`): each car follows the one ahead in its lane, including the player. The desired speed depends on the lane: the rightmost is the slowest, and that's where most trucks drive.
+- **Lane changes**, simplified MOBIL style: a car overtakes a slow vehicle or moves back right if the lane is clear. It checks the gaps ahead and behind in the target lane, signals for 1.6 s, then moves over in 3 s. It aborts if the gap closes.
+- **Detection** (`src/traffic/sat.ts`): oriented boxes tested with the separating axis theorem. The axis of least overlap gives the normal and the depth; the deepest corner gives the contact point.
+- **Response** (`src/traffic/impulse.ts`): a normal impulse with rotation and restitution, then tangential Coulomb friction. Linear and angular momentum are conserved (tested). Cars that are hit become free bodies that slide and spin, then ease back into a lane and rejoin the flow. The bodywork dents locally, the camera shakes slightly and a dull thud plays. Guardrails are contacts against a fixed wall.
+- **Near misses**: passing within 0.8 m sideways, without contact, is counted.
+
+## Procedural world
+
+- **Road** (`src/world/road.ts`): the curvature κ(s) is a smoothed noise of the arc length, with a dead zone that creates straights. The heading is the integral of the curvature, which gives a sequence of clothoid-like arcs. A slight restoring force on the heading keeps the road from turning back on itself. Elevation follows a gentle noise. Everything is deterministic for a given seed, and the samples are indexed in a spatial grid for world → road projections.
+- **Road chunks** of 100 m, built ahead and removed behind: markings as colour bands (no decals, so no z-fighting), kerbs, guardrails, street lights and signs.
+- **Terrain tiles** of 256 m around the car: fBm hills, flattened under the road with a gentle embankment. Trees and rocks are instanced per tile. Each tile or chunk is built in local coordinates, which keeps float32 precision good however far you drive. Everything outside the view radius is freed (geometries and instance buffers).
+- **Sky**: a gradient dome (shader) with sun, clouds and stars, a slow day/night cycle (one game hour every two minutes) or a fixed hour. The fog takes the colour of the horizon. Headlights and street lights come on at night. Mist and light rain are optional; rain slightly reduces grip.
+
+## Real circuits
+
+The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 historic circuits (Paul Ricard, Magny-Cours, Imola, Hockenheim…). The scripts that generate the data are in `scripts/` (see each one's header). The layouts come from [bacinger/f1-circuits](https://github.com/bacinger/f1-circuits) (MIT licence, © Tomislav Bacinger). They are GPS centrelines converted to metres in `src/world/circuitData.ts` (x = east, z = south, so the corners aren't mirrored).
+
+- **OpenStreetMap layouts** (`scripts/build-osm-trace.cjs`, output in `scripts/traces/`): when OSM describes the circuit (a `type=circuit` relation, `highway=raceway` ways drawn on the real streets), the old survey is walked every 2 m and each step is attached to the nearest OSM segment going the same way. This method copes with branches (pit exits) and ways split into pieces. The loop starts from the relation's "start-finish" point, and it is smoothed less (σ = 2.5 m instead of 5). The elevation profile is recomputed along the new layout. This is done for Monaco: 413 points instead of 160, the line exactly in place (it was 36 m off) and the tight corners at their true radius (the old layout strayed up to 8.6 m from them). The profile starts at 8 m on the line and climbs to 44 m at Casino. At Sainte-Dévote, a wider filter removes a bump caused by the buildings and the bridge.
+- **Layout** (`src/world/circuit.ts`): a centripetal Catmull-Rom spline is passed through the surveyed points, then smoothed (Gaussian, σ = 5 m) to remove the survey's corners. It is finally resampled every 2 m. The length is adjusted to an integer number of samples, i.e. less than 0.1 % scale difference. The resulting lengths are within 1.5 % of the official lengths, except Indianapolis (3 % shorter) and Estoril (4.5 % shorter), whose surveys are shorter.
+- **Loop**: a circuit's road is one lap repeated forever. The arc length keeps increasing lap after lap and the heading stays continuous across the line, so physics, camera and projection work with no special case. The whole track is built on load, which lets you see the other side of the circuit; only the terrain is loaded around the car.
+- **Crossings**: where the layout crosses itself (Suzuka's figure eight), the second branch rises onto an 8 m bridge with 220 m ramps. The terrain stays at the level of the lower branch, and pillars hold up the bridge.
+- **Dressing**: kerbs only in corners, a chequered start line, a gantry, a grandstand and pits along the main straight. Street circuits (Monaco, Singapore, Baku, Jeddah, Las Vegas) are narrower and lined with barriers. Night races are lit, and the scenery is desert in Bahrain, Qatar, Abu Dhabi, Jeddah and Las Vegas.
+- **Timer** (`src/world/lapTimer.ts`): you start with a flying lap, 260 m before the line. The line crossing is interpolated within the simulation step. A lap is invalid if you leave the paved area, cross the line backwards, cut the track or use R. The best lap is saved for each circuit and each car.
+
+- **Real elevation and landscape** (`src/world/circuitElevation.ts`): altitudes come from a digital elevation model (EU-DEM 25 m in Europe, SRTM 30 m elsewhere), queried through the [OpenTopoData](https://www.opentopodata.org/) API. There is a point every 20 m along the track and a 150 m grid extending 1.2 km around the circuit.
+  - These models see the tops of buildings, trees and bridges. The track profile therefore goes through a morphological opening (which flattens bumps shorter than 200 m, like the buildings along street circuits), then a sliding median (180 m) and smoothing. The gradient is then capped at 18 %, like Raidillon.
+  - The grid around the circuit goes through a morphological opening (minimum then maximum over 3×3 cells), which flattens the buildings without touching the hills. A light noise adds the detail the grid doesn't carry.
+  - On circuits built on flat ground (Singapore, Mexico City, Buenos Aires, Montreal, Albert Park, Indianapolis, Miami), lines of trees and buildings are too long for this filter. The profile there goes through a much wider opening (≈ 800 m), and the grid around it through a 5×5 cell opening.
+  - On coastal circuits, everything at sea level becomes water. A 40 m grid covers the 300 m around the track, which brings out harbours and seafronts, and the bank down to the water is short. Sea level is set per circuit (the Caspian, at Baku, is at −28 m).
+  - At the Suzuka crossing, the upper branch is raised to pass at least 8 m above the other.
+  - Where another part of the track passes just below (the Suzuka bridge, the Monaco hairpin above the tunnel) or very close and lower, the terrain follows the lower road. It therefore never covers a track. The track edge drops to the ground like a retaining wall, except above another road, and pillars hold up anything floating more than 4 m above the ground.
+- **Real Monaco scenery** (`src/world/cityScenery.ts`, data in `src/world/city/monaco.ts`): taken from [OpenStreetMap](https://www.openstreetmap.org/copyright) (© OpenStreetMap contributors, ODbL licence) with `scripts/build-city.cjs`. The data is only downloaded if you choose Monaco (27 KB compressed).
+  - **Buildings**: the 803 buildings within 350 m of the track are extruded to their real height (number of floors × 3.2 m when OSM gives it, otherwise estimated from the footprint). The façades are in Riviera colours, with a band of windows per floor (12 at most), and low buildings have tiled roofs. Any building that would encroach on the track is removed, except above the tunnel, where it rests on the roof.
+  - **Tunnel**: where the track runs along an OSM road tunnel (the one on Boulevard Louis II), it is covered, with walls, a ceiling and a row of lamps. A 7-storey hotel block, like the Fairmont, sits on the entrance: it starts 16 m before and goes 140 m inside. It widens on the sea side and stops dead if it touches another part of the track.
+  - **Harbour**: the OSM coastline (land on the left, sea on the right) decides what is sea or quay within 150 m. The basins of Port Hercule are therefore in place, with a short bank down to the water. Yachts of 18 to 52 m, with one to three decks or under sail, are moored stern-to along the pontoons and quays visible from the track: they stick out past the barriers, as in real life. Monaco's data is preloaded as soon as the circuit is chosen in the menu.
+  - **Around**: swimming pools (including the Stade Nautique) and palm trees where OSM has trees replace the generic pines and rocks.
+  - **Ground**: it is paved and in light stone, and gives way to scrubland above 95 m. The tall retaining walls are stone.
+- **Street circuits** (Monaco, Singapore, Baku, Jeddah, Las Vegas): kerbs only in corners tighter than 45 m radius, plain-coloured advertising boards (no brands) on the barriers, and semi-transparent catch fences on posts, leaning towards the track at the top.
+- **Banked corners**: Hugenholtz (19°) and Arie Luyendyk (18°) at Zandvoort, and the oval turn at Indianapolis (9°). The track, terrain and car follow the banking. In the physics, gravity pulls down the banking, and tyre load increases when turning into the slope (a·tanθ): you go faster than on the flat, which the tests check.
+
+- **Night on circuits**: every circuit has street lights, switched on at dusk, and warm overall lighting that rises with the night, like the floodlights of night races (Singapore has about 1,500). The F1 car has no headlights, like the real ones, which never had any: only its red rear light. Road cars keep theirs.
+- **Race time**: with the slow cycle, a circuit starts at its Grand Prix start time (3 pm in Europe, 5:12 pm in Abu Dhabi, 8:30 pm for night races). A fixed hour chosen in the settings is respected.
+
+## Architecture
+
+```
+src/
+  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, RNG/noise, maths, settings
+  world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
+  vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
+  traffic/   IDM, SAT, impulses, traffic system
+  modes/     one config per mode (road, car, traffic, camera)
+  world/circuit*.ts, lapTimer.ts   real circuits: data, lap building, dressing, timer
+  ui/        menu, HUD, settings panel, touch controls, styles
+  game.ts    orchestration
+tests/       Vitest tests of the pure functions
+```
+
+## Performance
+
+At medium quality, measured in the development browser:
+
+- a steady 60 fps;
+- about 60 to 190 draw calls;
+- a JavaScript heap stable between 40 and 65 MB over a drive of several kilometres;
+- the same number of geometries after six mode changes, so no leak.
+
+Low quality reduces view distance and tree density, and turns off shadows.
+
+For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count.

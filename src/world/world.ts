@@ -1,0 +1,239 @@
+import * as THREE from 'three';
+import { hashString } from '../core/rng';
+import type { ModeConfig } from '../modes/types';
+import { buildLap, circuitRoad } from './circuit';
+import { buildCircuitDecor } from './circuitDecor';
+import { buildCity, loadCity, loadedCity, seaTest, type CityData } from './cityScenery';
+import type { CircuitData } from './circuitData';
+import { DS, RoadPath } from './road';
+import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadMaterials } from './roadMesh';
+import { buildTile, createPropGeometries, TILE, type PropGeometries, type SceneryMaterials, type Tile } from './scenery';
+import { Terrain } from './terrain';
+
+export interface WorldQuality {
+  viewDist: number;
+  tileRes: number;
+  treeScale: number;
+  shadows: boolean;
+}
+
+/**
+ * Streams the world around a focus point: the road centreline is generated
+ * ahead, road chunks are built along the arc length, terrain tiles on a grid
+ * around the focus. Everything out of range is disposed (geometry + instance
+ * buffers) so memory stays flat on endless drives.
+ *
+ * On a real circuit the whole lap is built once (a few thousand metres of
+ * track, so that the far side of the circuit stays visible); only the
+ * terrain tiles keep streaming.
+ */
+export class World {
+  readonly road: RoadPath;
+  readonly terrain: Terrain;
+  readonly group = new THREE.Group();
+  readonly seed: number;
+  private chunks = new Map<number, RoadChunk>();
+  private tiles = new Map<string, Tile>();
+  private dirty = new Set<string>();
+  private roadMats: RoadMaterials;
+  private sceneryMats: SceneryMaterials;
+  private props: PropGeometries;
+  private decor: { group: THREE.Group; dispose(): void } | null = null;
+  /** Real city around a street circuit, loaded on demand. */
+  private city: { group: THREE.Group; dispose(): void } | null = null;
+  private disposed = false;
+
+  constructor(
+    readonly mode: ModeConfig,
+    seedText: string,
+    public quality: WorldQuality,
+    readonly circuit: CircuitData | null = null,
+  ) {
+    this.seed = hashString(seedText + ':' + mode.id);
+    this.road = circuit ? new RoadPath(this.seed, circuitRoad(mode.road, circuit), buildLap(circuit)) : new RoadPath(this.seed, mode.road);
+    this.terrain = new Terrain(this.road, this.seed);
+    this.roadMats = {
+      surface: new THREE.MeshLambertMaterial({ vertexColors: true }),
+      lamp: new THREE.MeshLambertMaterial({ color: 0x444444, emissive: 0xffd49a, emissiveIntensity: 0 }),
+      fence: new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false }),
+    };
+    this.sceneryMats = {
+      ground: new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }),
+      props: new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }),
+    };
+    this.props = createPropGeometries();
+    this.road.ensure(3000);
+    if (this.road.loop) {
+      for (let c = 0; c < Math.ceil(this.road.loop.n / CHUNK_SAMPLES); c++) {
+        const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side));
+        this.chunks.set(c, chunk);
+        this.group.add(chunk.group);
+      }
+      this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props);
+      this.group.add(this.decor.group);
+      const ready = circuit ? loadedCity(circuit.id) : null;
+      if (ready) this.addCity(ready);
+      else {
+        // Not preloaded yet: add it when it arrives, and redo the terrain for its coastline.
+        void (circuit ? loadCity(circuit.id) : null)?.then((data) => {
+          if (this.disposed) return;
+          this.addCity(data);
+          this.rebuild(this.quality);
+        });
+      }
+    }
+  }
+
+  /**
+   * Circuits: the skirt at the edge of the track reaches down to the ground,
+   * like a retaining wall, except over another road (a bridge).
+   */
+  private skirtDepth(i: number, side: 1 | -1): number {
+    const r = this.road;
+    const q = r.toWorld(i * DS, side * (r.halfWidth + 1));
+    if (r.otherBelow(q.x, q.z, i, q.y - 3)) return 2;
+    return Math.min(Math.max(q.y - this.terrain.heightAt(q.x, q.z) + 0.5, 2), 25);
+  }
+
+  private addCity(data: CityData): void {
+    if (data.coast.length) this.terrain.sea = seaTest(data.coast);
+    this.city = buildCity(this.road, this.terrain, data, this.sceneryMats.props, this.quality.shadows);
+    this.group.add(this.city.group);
+  }
+
+  /** Arc length where the car is placed at the start. */
+  get spawnS(): number {
+    // Circuits: a rolling start on the approach to the line, so the first lap is a flying lap.
+    return this.road.loop ? -260 : 220;
+  }
+
+  setNight(night: number): void {
+    (this.roadMats.lamp as THREE.MeshLambertMaterial).emissiveIntensity = night * 2.2;
+  }
+
+  private markDirty(fromIndex: number): void {
+    const m = this.terrain.margin;
+    for (let i = fromIndex; i <= this.road.lastIndex; i += 4) {
+      const x = this.road.x(i);
+      const z = this.road.z(i);
+      for (let tx = Math.floor((x - m) / TILE); tx <= Math.floor((x + m) / TILE); tx++) {
+        for (let tz = Math.floor((z - m) / TILE); tz <= Math.floor((z + m) / TILE); tz++) {
+          const key = `${tx},${tz}`;
+          if (this.tiles.has(key)) this.dirty.add(key);
+        }
+      }
+    }
+  }
+
+  /** @param budget max terrain tiles built this call */
+  update(fx: number, fz: number, fs: number, budget = 1): void {
+    const q = this.quality;
+    const before = this.road.lastIndex;
+    if (this.road.ensure(fs + q.viewDist * 1.6 + 1200) > 0) this.markDirty(before + 1);
+    this.road.prune(fs - 4000);
+
+    // Road chunks along the arc length.
+    if (!this.road.loop) this.streamChunks(fs);
+    this.updateTiles(fx, fz, budget);
+  }
+
+  private streamChunks(fs: number): void {
+    const q = this.quality;
+    const c0 = Math.max(Math.ceil(this.road.firstIndex / CHUNK_SAMPLES), Math.floor((fs - 350) / (CHUNK_SAMPLES * DS)));
+    const c1 = Math.min(Math.floor(this.road.lastIndex / CHUNK_SAMPLES) - 1, Math.floor((fs + q.viewDist * 1.3) / (CHUNK_SAMPLES * DS)));
+    for (const [c, chunk] of this.chunks) {
+      if (c < c0 || c > c1) {
+        this.group.remove(chunk.group);
+        chunk.dispose();
+        this.chunks.delete(c);
+      }
+    }
+    for (let c = c0; c <= c1; c++) {
+      if (!this.chunks.has(c)) {
+        const chunk = buildRoadChunk(this.road, c, this.roadMats);
+        this.chunks.set(c, chunk);
+        this.group.add(chunk.group);
+      }
+    }
+  }
+
+  private updateTiles(fx: number, fz: number, budget: number): void {
+    const q = this.quality;
+    // Terrain tiles in a disc around the focus.
+    const radius = q.viewDist + TILE * 0.75;
+    const ctx = Math.floor(fx / TILE);
+    const ctz = Math.floor(fz / TILE);
+    const r = Math.ceil(radius / TILE);
+    const wanted: { tx: number; tz: number; d: number }[] = [];
+    const keep = new Set<string>();
+    for (let tx = ctx - r; tx <= ctx + r; tx++) {
+      for (let tz = ctz - r; tz <= ctz + r; tz++) {
+        const cx = Math.max(tx * TILE, Math.min(fx, tx * TILE + TILE));
+        const cz = Math.max(tz * TILE, Math.min(fz, tz * TILE + TILE));
+        const d = Math.hypot(cx - fx, cz - fz);
+        if (d > radius) continue;
+        const key = `${tx},${tz}`;
+        keep.add(key);
+        if (!this.tiles.has(key) || this.dirty.has(key)) wanted.push({ tx, tz, d });
+      }
+    }
+    for (const [key, tile] of this.tiles) {
+      if (!keep.has(key)) {
+        this.group.remove(tile.group);
+        tile.dispose();
+        this.tiles.delete(key);
+        this.dirty.delete(key);
+      }
+    }
+    wanted.sort((a, b) => a.d - b.d);
+    // Build more when something close is missing (start, teleport).
+    const n = wanted.length && wanted[0].d < 200 ? Math.max(budget, 3) : budget;
+    for (let k = 0; k < Math.min(n, wanted.length); k++) {
+      const { tx, tz } = wanted[k];
+      const key = `${tx},${tz}`;
+      const old = this.tiles.get(key);
+      if (old) {
+        this.group.remove(old.group);
+        old.dispose();
+      }
+      const tile = buildTile(tx, tz, this.road, this.terrain, this.seed, this.sceneryMats, this.props, {
+        res: q.tileRes,
+        treeScale: q.treeScale,
+        shadows: q.shadows,
+      });
+      this.tiles.set(key, tile);
+      this.dirty.delete(key);
+      this.group.add(tile.group);
+    }
+  }
+
+  /** Builds everything needed around the focus synchronously. */
+  warmup(fx: number, fz: number, fs: number): void {
+    this.update(fx, fz, fs, 1000);
+  }
+
+  /** Rebuilds all tiles (quality change). */
+  rebuild(quality: WorldQuality): void {
+    this.quality = quality;
+    for (const key of this.tiles.keys()) this.dirty.add(key);
+  }
+
+  get stats(): { chunks: number; tiles: number } {
+    return { chunks: this.chunks.size, tiles: this.tiles.size };
+  }
+
+  dispose(): void {
+    for (const c of this.chunks.values()) c.dispose();
+    for (const t of this.tiles.values()) t.dispose();
+    this.decor?.dispose();
+    this.city?.dispose();
+    this.disposed = true;
+    this.chunks.clear();
+    this.tiles.clear();
+    this.group.clear();
+    this.props.pine.dispose();
+    this.props.leafy.dispose();
+    this.props.rock.dispose();
+    for (const m of [this.roadMats.surface, this.roadMats.lamp, this.roadMats.fence, this.sceneryMats.ground, this.sceneryMats.props]) m.dispose();
+  }
+}

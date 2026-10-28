@@ -1,0 +1,550 @@
+import * as THREE from 'three';
+import { AudioEngine } from './core/audio';
+import { Input } from './core/input';
+import { Loop } from './core/loop';
+import { clamp, G, KMH, wrapAngle } from './core/math';
+import { loadBestLap, loadSettings, QUALITY_PRESETS, saveBestLap, saveSettings, type Settings } from './core/settings';
+import { MODES } from './modes';
+import type { ModeConfig, ModeId } from './modes/types';
+import { Traffic } from './traffic/traffic';
+import { GamepadNav } from './ui/gamepadNav';
+import { Hud } from './ui/hud';
+import { Minimap } from './ui/minimap';
+import { Menu } from './ui/menu';
+import { SettingsPanel } from './ui/settingsPanel';
+import { TouchControls } from './ui/touch';
+import { createCarMaterials, type CarMaterials } from './vehicle/carModel';
+import type { Assists, Controls } from './vehicle/carPhysics';
+import { ChaseCamera } from './vehicle/chaseCamera';
+import { SkidMarks, Smoke } from './vehicle/effects';
+import { Player } from './vehicle/player';
+import { raceHour } from './world/circuit';
+import { CIRCUITS, type CircuitData } from './world/circuitData';
+import { formatLap, LapTimer } from './world/lapTimer';
+import { Rain } from './world/rain';
+import { Sky } from './world/sky';
+import { World } from './world/world';
+
+type State = 'menu' | 'drive' | 'paused';
+
+interface Session {
+  mode: ModeConfig;
+  world: World;
+  player: Player;
+  traffic: Traffic | null;
+  skids: SkidMarks;
+  smoke: Smoke;
+  driftScore: number;
+  circuit: CircuitData | null;
+  lap: LapTimer | null;
+  /** Arc length at the previous step (lap timing). */
+  prevS: number;
+}
+const IDLE: Controls = { steer: 0, throttle: 0, brake: 0, handbrake: 1 };
+
+export class Game {
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private cam: ChaseCamera;
+  private sky: Sky;
+  private rain = new Rain();
+  private headlight = new THREE.SpotLight(0xfff1d6, 0, 140, 0.55, 0.6, 1.2);
+  /**
+   * Floodlighting of a circuit at night (like the night races' projectors): a
+   * warm fill over the whole scene, off on the endless road.
+   */
+  private flood = new THREE.HemisphereLight(0xfff1dc, 0x6e6a62, 0);
+  private input = new Input();
+  private audio = new AudioEngine();
+  private settings: Settings;
+  private storageOk = true;
+  private menu: Menu;
+  private hud: Hud;
+  private minimap: Minimap;
+  private panel: SettingsPanel;
+  private touch: TouchControls | null = null;
+  private menuNav: GamepadNav;
+  private panelNav: GamepadNav;
+  private carMats: CarMaterials = createCarMaterials();
+  private s: Session | null = null;
+  private state: State = 'menu';
+  private hour: number;
+  private loop: Loop;
+  private impactCooldown = 0;
+  private controls: Controls = { ...IDLE };
+  private focus = new THREE.Vector3();
+  private fps = 60;
+  private fogTint = new THREE.Color();
+
+  constructor(private container: HTMLElement) {
+    this.settings = loadSettings();
+    this.hour = this.settings.hour;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Neutral keeps hues and only rolls off highlights, so the sun can be bright without washing out.
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    container.appendChild(this.renderer.domElement);
+    this.cam = new ChaseCamera(window.innerWidth / window.innerHeight);
+    this.cam.view = this.settings.view;
+    this.sky = new Sky(this.scene);
+    this.scene.add(this.rain.group);
+    this.scene.add(this.flood);
+    this.headlight.position.set(0, 0.9, 1.8);
+    this.headlight.target.position.set(0, -0.4, 25);
+
+    const ui = document.body;
+    this.menu = new Menu(ui, this.settings.seed, this.settings.track, this.settings.lastMode, (mode, seed, track) =>
+      this.start(mode, seed, track),
+    );
+    this.hud = new Hud(ui);
+    this.minimap = new Minimap(ui);
+    this.panel = new SettingsPanel(ui, this.settings, {
+      onChange: (k, v) => this.change(k, v),
+      onSeed: (seed) => {
+        this.change('seed', seed);
+        if (this.s) this.start(this.s.mode.id, seed, this.settings.track);
+      },
+      onResume: () => this.togglePanel(false),
+      onMenu: () => this.toMenu(),
+    });
+    if (TouchControls.supported()) {
+      this.touch = new TouchControls(ui, this.input.touch);
+      this.touch.setVisible(false);
+    }
+    this.menuNav = new GamepadNav(this.menu.el);
+    this.panelNav = new GamepadNav(this.panel.el);
+    // Browsers only start audio after a user gesture; retry on each one until it runs.
+    this.input.onGesture = () => {
+      if (this.audio.ready && !this.audio.suspended) return;
+      const first = !this.audio.ready;
+      this.audio.init();
+      if (first) {
+        this.audio.setVolume(this.settings.volume);
+        this.audio.setMusic(this.settings.music);
+      }
+    };
+    this.input.onPadChange = (name) => {
+      this.menu.setPad(name);
+      if (this.state !== 'menu') this.hud.showHint(name ? `Gamepad connected: ${name}` : 'Gamepad disconnected', 3);
+    };
+
+    this.applyQuality();
+    window.addEventListener('resize', () => this.resize());
+    new ResizeObserver(() => this.resize()).observe(container);
+    document.addEventListener('visibilitychange', () => (document.hidden ? this.audio.suspend() : this.audio.resume()));
+    this.resize();
+
+    this.load(this.settings.lastMode, this.settings.seed, this.settings.track);
+    this.hud.setVisible(false);
+    this.loop = new Loop(120, (dt) => this.step(dt), (a, dt) => this.frame(a, dt));
+    this.loop.start();
+    (window as unknown as { __game: Game }).__game = this;
+  }
+
+  // ---------------------------------------------------------------- session
+
+  private load(modeId: ModeId, seed: string, track: string): void {
+    this.unload();
+    const mode = MODES[modeId];
+    const q = QUALITY_PRESETS[this.settings.quality];
+    const circuit = CIRCUITS.find((c) => c.id === track) ?? null;
+    const world = new World(mode, seed, { viewDist: q.viewDist, tileRes: q.tileRes, treeScale: q.treeScale, shadows: q.shadows }, circuit);
+    const player = new Player(mode, this.carMats);
+    player.place(world, world.spawnS, circuit ? 0 : mode.startLane, 0);
+    world.warmup(player.phys.x, player.phys.z, world.spawnS);
+    const skids = new SkidMarks();
+    const smoke = new Smoke();
+    smoke.setScale(this.renderer.domElement.height);
+    let traffic: Traffic | null = null;
+    if (mode.traffic && !circuit) {
+      traffic = new Traffic(world.road, mode.traffic, this.carMats, world.seed);
+      traffic.density = this.settings.traffic;
+      traffic.populate(world.spawnS);
+      this.scene.add(traffic.group);
+    }
+    this.scene.add(world.group, player.visual.root, skids.mesh, smoke.points);
+    player.visual.root.add(this.headlight, this.headlight.target);
+    const lap = circuit ? new LapTimer(world.road.lapLength, loadBestLap(circuit.id, mode.id)) : null;
+    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS };
+    this.cam.snap();
+    player.render(1);
+  }
+
+  private unload(): void {
+    const s = this.s;
+    if (!s) return;
+    this.scene.remove(s.world.group, s.player.visual.root, s.skids.mesh, s.smoke.points);
+    s.player.visual.root.remove(this.headlight, this.headlight.target);
+    if (s.traffic) {
+      this.scene.remove(s.traffic.group);
+      s.traffic.dispose();
+    }
+    s.world.dispose();
+    s.player.dispose();
+    s.skids.dispose();
+    s.smoke.dispose();
+    this.s = null;
+  }
+
+  private start(modeId: ModeId, seed: string, track: string): void {
+    this.settings.lastMode = modeId;
+    this.settings.seed = seed;
+    this.settings.track = track;
+    this.persist();
+    this.load(modeId, seed, track);
+    const s = this.s!;
+    // With the slow day cycle, a circuit starts at the time its Grand Prix does; a fixed hour is kept.
+    if (s.circuit && this.settings.timeMode === 'cycle') this.hour = raceHour(s.circuit.id);
+    s.player.place(s.world, s.world.spawnS, s.circuit ? 0 : s.mode.startLane, s.mode.startSpeedKmh / KMH);
+    s.player.phys.gearbox.gear = Math.min(3, s.mode.car.gears.length);
+    this.state = 'drive';
+    this.menu.hide();
+    this.panel.close();
+    this.hud.setVisible(true);
+    this.touch?.setVisible(true);
+    this.audio.init();
+    if (s.circuit) {
+      this.hud.showHint(`${s.circuit.name} · out lap, the timer starts at the line`, 6);
+      return;
+    }
+    this.hud.showHint(
+      this.input.padName
+        ? 'Start: settings · Y: camera · B: back to the road · Back: hide HUD'
+        : 'Esc: settings · C: camera · R: back to the road · H: hide HUD',
+      7,
+    );
+  }
+
+  private toMenu(): void {
+    this.panel.close();
+    this.state = 'menu';
+    this.hud.setVisible(false);
+    this.touch?.setVisible(false);
+    this.menu.show(this.settings.seed);
+    this.menuNav.reset();
+  }
+
+  private togglePanel(open = !this.panel.isOpen): void {
+    if (this.state === 'menu') return;
+    if (open) {
+      this.panel.sync(this.settings);
+      this.panel.open();
+      this.panelNav.reset();
+      this.state = 'paused';
+    } else {
+      this.panel.close();
+      this.state = 'drive';
+    }
+  }
+
+  // --------------------------------------------------------------- settings
+
+  private persist(): void {
+    this.storageOk = saveSettings(this.settings);
+    this.panel?.setStorageOk(this.storageOk);
+  }
+
+  private change<K extends keyof Settings>(key: K, value: Settings[K]): void {
+    this.settings[key] = value;
+    this.persist();
+    switch (key) {
+      case 'hour':
+        this.hour = value as number;
+        break;
+      case 'quality':
+        this.applyQuality();
+        break;
+      case 'view':
+        this.cam.view = value as Settings['view'];
+        break;
+      case 'traffic':
+        if (this.s?.traffic) this.s.traffic.density = value as number;
+        break;
+      case 'volume':
+        this.audio.setVolume(value as number);
+        break;
+      case 'music':
+        this.audio.setMusic(value as boolean);
+        break;
+    }
+  }
+
+  private applyQuality(): void {
+    const q = QUALITY_PRESETS[this.settings.quality];
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixelRatio));
+    this.renderer.shadowMap.enabled = q.shadows;
+    const sun = this.sky.sun;
+    sun.castShadow = q.shadows;
+    if (q.shadows) {
+      sun.shadow.mapSize.set(q.shadowSize, q.shadowSize);
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null as unknown as THREE.WebGLRenderTarget;
+      const c = sun.shadow.camera;
+      c.left = -45;
+      c.right = 45;
+      c.top = 45;
+      c.bottom = -45;
+      c.near = 10;
+      c.far = 400;
+      c.updateProjectionMatrix();
+      sun.shadow.bias = -0.0005;
+      sun.shadow.normalBias = 0.04;
+    }
+    this.cam.camera.far = q.viewDist * 1.6;
+    this.cam.camera.updateProjectionMatrix();
+    if (this.s) this.s.world.rebuild({ viewDist: q.viewDist, tileRes: q.tileRes, treeScale: q.treeScale, shadows: q.shadows });
+    this.resize();
+  }
+
+  private resize(): void {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.renderer.setSize(w, h, false);
+    this.cam.camera.aspect = w / h;
+    this.cam.camera.updateProjectionMatrix();
+    this.s?.smoke.setScale(this.renderer.domElement.height);
+  }
+
+  // ------------------------------------------------------------- simulation
+
+  private step(dt: number): void {
+    const s = this.s;
+    if (!s || this.state === 'paused') return;
+    const ph = s.player.phys;
+    const c = this.controls;
+    if (this.state === 'drive' && this.autopilot) this.autopilotStep(c);
+    else if (this.state === 'drive' && this.testControls) Object.assign(c, this.testControls);
+    else if (this.state === 'drive') {
+      c.steer = this.input.steer;
+      c.throttle = this.input.throttle;
+      c.brake = this.input.brake;
+      c.handbrake = this.input.handbrake;
+    } else Object.assign(c, IDLE);
+    const assists: Assists = {
+      abs: this.settings.abs,
+      autoGear: this.settings.autoGear,
+      help: clamp(this.settings.assist * s.mode.assistScale, 0, 1),
+    };
+    const wet = this.settings.weather === 'rain' ? 0.85 : 1;
+    const wall = s.player.step(dt, c, assists, s.world, wet);
+    s.player.setBrakeLight(c.brake > 0.1 && ph.vx > 0.5);
+    if (s.lap && this.state === 'drive') this.lapStep(s, dt);
+
+    this.impactCooldown -= dt;
+    let impact = wall;
+    if (s.traffic) {
+      s.traffic.update(dt, s.player);
+      for (const im of s.traffic.impacts) if (im.withPlayer) impact = Math.max(impact, im.impulse);
+    }
+    if (impact > 600 && this.impactCooldown <= 0) {
+      const k = clamp(impact / (ph.p.mass * 8), 0.1, 1);
+      this.cam.kick(0.15 + k * 0.4);
+      this.audio.thud(k);
+      this.impactCooldown = 0.25;
+    }
+
+    // Drift score: angle × speed × time while sliding.
+    const beta = Math.abs(ph.slipAngle) * (180 / Math.PI);
+    if (s.mode.id === 'drift' && beta > 10 && ph.speed > 8 && !s.player.recover) s.driftScore += beta * ph.speed * dt * 0.1;
+
+    // Tyre marks and smoke.
+    const hx = Math.sin(ph.heading);
+    const hz = Math.cos(ph.heading);
+    const smokeK = s.mode.id === 'drift' ? 1 : 0.4;
+    for (let k = 0; k < 4; k++) {
+      const w = ph.wheels[k];
+      const intensity = s.player.recover ? 0 : clamp((w.slide - 0.08) * 1.6, 0, 1);
+      s.skids.add(k, w.wx, s.player.y, w.wz, hx, hz, intensity, s.mode.car.style === 'f1' ? 0.36 : 0.22);
+      if (w.slide > 0.3 && ph.speed > 4 && Math.random() < 0.35 * smokeK) s.smoke.emit(w.wx, s.player.y, w.wz, ph.velX, ph.velZ, w.slide);
+    }
+  }
+
+  private lapStep(s: Session, dt: number): void {
+    const lap = s.lap!;
+    const pr = s.player.proj;
+    if (s.player.recover) {
+      lap.invalidate();
+      return;
+    }
+    // Leaving the paved area (track, kerbs and run-off) voids the lap.
+    // Leaving the paved area (track, kerbs and run-off) voids the lap.
+    if (Math.abs(pr.u) > s.world.road.halfWidth) lap.invalidate();
+    const res = lap.update(dt, s.prevS, pr.s);
+    s.prevS = pr.s;
+    if (res === 'best') {
+      saveBestLap(s.circuit!.id, s.mode.id, lap.best!);
+      this.hud.showHint(`New best lap: ${formatLap(lap.best!)}`, 4);
+    } else if (res === 'lap') this.hud.showHint(`Lap ${lap.laps}: ${formatLap(lap.last!)}${lap.lastValid ? '' : ' (invalid)'}`, 3);
+  }
+
+  // ---------------------------------------------------------------- render
+
+  private frame(alpha: number, dt: number): void {
+    const s = this.s;
+    if (!s) return;
+    if (dt > 0) this.fps += (1 / dt - this.fps) * 0.05;
+    // Input is read every frame, even while paused, so the pad can drive the menus.
+    this.input.update(Math.min(dt, 0.05), s.player.phys.speed);
+    for (const a of this.input.takeActions()) {
+      if (this.state === 'menu') {
+        this.menuNav.handle(a === 'settings' ? 'confirm' : a);
+        continue;
+      }
+      if (this.panel.isOpen) {
+        if (a === 'settings' || a === 'back') this.togglePanel(false);
+        else this.panelNav.handle(a);
+        continue;
+      }
+      if (a === 'settings') this.togglePanel(true);
+      if (this.state !== 'drive') continue;
+      if (a === 'camera') this.change('view', this.cam.view === 'chase' ? 'cockpit' : 'chase');
+      if (a === 'reset') s.player.startRecover(s.world);
+      if (a === 'hud') this.hud.toggle();
+      if (a === 'shiftUp' && !this.settings.autoGear) s.player.phys.gearbox.shiftUp(s.player.phys.vx);
+      if (a === 'shiftDown' && !this.settings.autoGear) s.player.phys.gearbox.shiftDown(s.player.phys.vx);
+    }
+
+    const ph = s.player.phys;
+    const pr = s.player.proj;
+    s.world.update(ph.x, ph.z, pr.s, 1);
+    s.player.render(this.state === 'paused' ? 1 : alpha);
+    s.traffic?.render(this.state === 'paused' ? 1 : alpha);
+    s.smoke.update(this.state === 'paused' ? 0 : dt);
+
+    if (this.settings.timeMode === 'cycle' && this.state !== 'paused') this.hour = (this.hour + dt / 120) % 24; // 1 game hour = 2 real minutes
+    const root = s.player.visual.root;
+    this.focus.copy(root.position);
+    this.sky.update(this.hour, QUALITY_PRESETS[this.settings.quality].viewDist, this.settings.fog, this.settings.weather, this.cam.camera, this.focus, dt);
+    s.world.setNight(this.sky.night);
+    // An F1 has no headlights (only its red rear light): it relies on the floodlights.
+    this.headlight.intensity = s.mode.car.style === 'f1' ? 0 : this.sky.night * 650;
+    this.flood.intensity = s.circuit ? this.sky.night * 1.5 : 0;
+    this.fogTint.copy(this.sky.fog.color).lerp(new THREE.Color(0xe6e2dc), 0.6);
+    s.smoke.setColor(this.fogTint);
+
+    // In cockpit view road cars hide their body (bonnet cam); the F1 keeps its open-wheel view.
+    const hideBody = this.cam.view === 'cockpit' && this.state !== 'menu' && s.mode.car.style !== 'f1';
+    s.player.visual.bodyMesh.visible = !hideBody;
+    if (s.player.visual.lights) s.player.visual.lights.visible = !hideBody;
+    for (const w of s.player.visual.wheels) w.steer.visible = !hideBody;
+
+    const terrain = s.world.terrain;
+    this.cam.update(
+      dt,
+      {
+        x: root.position.x,
+        y: root.position.y,
+        z: root.position.z,
+        heading: root.rotation.y,
+        velX: ph.velX,
+        velZ: ph.velZ,
+        speed: ph.speed,
+        forwardSpeed: ph.vx,
+        body: s.player.visual.body,
+      },
+      s.mode,
+      (x, z) => terrain.heightAt(x, z),
+      this.state === 'menu',
+    );
+    this.rain.update(dt, this.cam.camera.position, this.cam.velocity, this.settings.weather === 'rain');
+
+    const slide = Math.max(...ph.wheels.map((w) => w.slide));
+    this.audio.update(dt, {
+      rpm: ph.rpm,
+      throttle: ph.throttleOut,
+      speed: ph.speed,
+      slide,
+      cylinders: s.mode.car.engine.sound.cylinders,
+      brightness: s.mode.car.engine.sound.brightness,
+      active: this.state === 'drive',
+    });
+
+    if (this.state !== 'menu') {
+      this.hud.update(dt, {
+        speedKmh: Math.abs(ph.vx) * KMH,
+        gear: ph.gearbox.gear,
+        mode: s.mode.label,
+        manual: !this.settings.autoGear,
+        driftAngle: s.mode.id === 'drift' && ph.speed > 5 ? ph.slipAngle * (180 / Math.PI) : null,
+        driftScore: s.mode.id === 'drift' && this.settings.showDriftScore ? s.driftScore : null,
+        nearMisses: s.traffic && this.settings.showStats ? s.traffic.nearMisses : null,
+        distanceKm: this.settings.showStats ? s.player.distance / 1000 : null,
+        lost: Math.abs(pr.u) > s.world.road.halfWidth + 25 || (ph.speed < 1 && Math.abs(ph.slipAngle) > 1.2),
+        track: s.circuit?.name ?? null,
+        lap: s.lap,
+      });
+    }
+    // Minimap: only while driving (or paused), hidden with the HUD (H) or in the settings.
+    this.minimap.setVisible(this.state !== 'menu' && !this.hud.hidden && this.settings.showMinimap);
+    this.minimap.draw(s.world.road, pr.s, ph.x, ph.z, ph.heading, ph.speed, s.mode.car);
+
+    this.renderer.render(this.scene, this.cam.camera);
+  }
+
+  /** Debug/test helper exposed on window.__game. */
+  debug(): Record<string, unknown> {
+    const s = this.s;
+    const info = this.renderer.info;
+    return {
+      fps: Math.round(this.fps),
+      state: this.state,
+      mode: s?.mode.id,
+      speedKmh: s ? Math.round(s.player.phys.vx * KMH) : 0,
+      s: s ? Math.round(s.player.proj.s) : 0,
+      u: s ? +s.player.proj.u.toFixed(2) : 0,
+      slipDeg: s ? +(s.player.phys.slipAngle * 57.3).toFixed(1) : 0,
+      latG: s ? +(s.player.phys.ayF / G).toFixed(2) : 0,
+      world: s?.world.stats,
+      track: s?.circuit?.id ?? null,
+      lap: s?.lap ? { laps: s.lap.laps, current: s.lap.current, last: s.lap.last, best: s.lap.best, valid: s.lap.valid } : null,
+      traffic: s?.traffic?.count ?? 0,
+      drawCalls: info.render.calls,
+      triangles: info.render.triangles,
+      geometries: info.memory.geometries,
+      textures: info.memory.textures,
+    };
+  }
+
+  /** Test hook: drive with scripted controls. */
+  setTestControls(c: Partial<Controls> | null): void {
+    if (!c) {
+      this.testControls = null;
+      return;
+    }
+    this.testControls = { ...IDLE, handbrake: 0, ...c };
+  }
+  private testControls: Controls | null = null;
+  private autopilot: { kmh: number; lane: number } | null = null;
+
+  /** Test hook: follow a lane at a target speed (for long soak tests). */
+  setAutopilot(kmh: number | null, lane = this.s?.mode.startLane ?? 0): void {
+    this.autopilot = kmh === null ? null : { kmh, lane };
+  }
+
+  private autopilotStep(c: Controls): void {
+    const s = this.s!;
+    const ph = s.player.phys;
+    const pr = s.player.proj;
+    const ap = this.autopilot!;
+    const look = s.world.road.sample(pr.s + 6 + ph.speed * 0.6);
+    const dx = look.x - ph.x;
+    const dz = look.z - ph.z;
+    const lx = Math.cos(look.h), lz = -Math.sin(look.h);
+    const tx = dx + lx * ap.lane, tz = dz + lz * ap.lane;
+    const err = wrapAngle(Math.atan2(tx, tz) - ph.heading);
+    c.steer = clamp((-err * 2.2) / Math.max(ph.steerLock(), 0.05) * 0.25, -1, 1);
+    const dv = ap.kmh / KMH - ph.vx;
+    c.throttle = clamp(dv * 0.4, 0, 1);
+    c.brake = clamp(-dv * 0.3, 0, 1);
+    c.handbrake = 0;
+  }
+
+  dispose(): void {
+    this.loop.stop();
+    this.unload();
+    this.input.dispose();
+    this.renderer.dispose();
+    this.container.innerHTML = '';
+  }
+}

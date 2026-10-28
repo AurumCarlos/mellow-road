@@ -1,0 +1,305 @@
+import * as THREE from 'three';
+import { clamp, dampFactor, lerp, lerpAngle, smoothstep } from '../core/math';
+import type { ModeConfig, RoadParams } from '../modes/types';
+import { resolveContact, staticBody, type Body } from '../traffic/impulse';
+import { corners, type OBB } from '../traffic/sat';
+import type { RoadProjection } from '../world/road';
+import { TILE } from '../world/scenery';
+import type { World } from '../world/world';
+import { CarPhysics, type Assists, type Controls } from './carPhysics';
+import { CarVisual, type CarKind, type CarMaterials } from './carModel';
+
+const SUBSTEPS = 2;
+
+interface Recover {
+  t: number;
+  dur: number;
+  x0: number;
+  z0: number;
+  h0: number;
+  y0: number;
+  s1: number;
+  u1: number;
+  speed: number;
+}
+
+/**
+ * The player's car: physics + visual + everything that ties it to the
+ * world (surface grip per wheel, ground height and slope, guard rails, soft
+ * respawn). Keeps the previous physics pose for render interpolation.
+ */
+export class Player {
+  readonly phys: CarPhysics;
+  readonly visual: CarVisual;
+  readonly proj: RoadProjection = { s: 0, u: 0, y: 0, h: 0, i: 0 };
+  readonly obb: OBB;
+  private prev = { x: 0, z: 0, h: 0, y: 0 };
+  y = 0;
+  private hint = 0;
+  /** Lateral ground slope (left side higher > 0). */
+  private sideSlope = 0;
+  /** Ground under each wheel, and the body's ground-following attitude (smoothed). */
+  private ground = [0, 0, 0, 0];
+  private groundPitch = 0;
+  private groundRoll = 0;
+  /** Vertical travel of each wheel relative to the body plane, for rendering. */
+  readonly wheelDrop = [0, 0, 0, 0];
+  recover: Recover | null = null;
+  distance = 0;
+  readonly tailMat = new THREE.MeshBasicMaterial({ vertexColors: true });
+  private body: Body = { x: 0, z: 0, vx: 0, vz: 0, w: 0, invMass: 0, invInertia: 0 };
+  private cs: number[] = [];
+  /** Road profile of the current world (a circuit overrides the mode's own). */
+  private rp: RoadParams;
+
+  constructor(
+    readonly mode: ModeConfig,
+    mats: CarMaterials,
+  ) {
+    this.phys = new CarPhysics(mode.car);
+    const kind: CarKind = mode.car.style === 'f1' ? 'f1' : mode.car.style === 'drift' ? 'drift' : 'sedan';
+    this.visual = new CarVisual(kind, mode.car.color, mats, true, this.tailMat);
+    const b = mode.car.body;
+    this.obb = { x: 0, z: 0, heading: 0, hl: b.length / 2, hw: b.width / 2 };
+    this.body.invMass = 1 / mode.car.mass;
+    this.body.invInertia = 1 / mode.car.inertia;
+    this.rp = mode.road;
+  }
+
+  /** Offset of the body centre from the CG (the CG sits between the axles). */
+  get bodyOffset(): number {
+    const k = this.visual.kind;
+    return k === 'f1' ? 0.5 : k === 'drift' ? 0.21 : -0.32;
+  }
+
+  place(world: World, s: number, u: number, speed: number): void {
+    this.rp = world.road.params;
+    const p = world.road.toWorld(s, u);
+    this.phys.reset(p.x, p.z, p.h, speed);
+    this.phys.gearbox.gear = 1;
+    this.hint = Math.floor(s / 2);
+    this.y = p.y;
+    this.recover = null;
+    this.savePrev();
+    this.updateObb();
+  }
+
+  private savePrev(): void {
+    this.prev.x = this.phys.x;
+    this.prev.z = this.phys.z;
+    this.prev.h = this.phys.heading;
+    this.prev.y = this.y;
+  }
+
+  private updateObb(): void {
+    const ph = this.phys;
+    const o = this.bodyOffset;
+    this.obb.x = ph.x + Math.sin(ph.heading) * o;
+    this.obb.z = ph.z + Math.cos(ph.heading) * o;
+    this.obb.heading = ph.heading;
+  }
+
+  /** Lane centre closest to u (or a sensible racing line). */
+  private laneCentre(u: number): number {
+    const p = this.rp;
+    if (p.markings === 'highway') {
+      const lw = p.width / p.lanes;
+      const k = Math.max(0, Math.min(p.lanes - 1, Math.floor((u + p.width / 2) / lw)));
+      return -p.width / 2 + lw * (k + 0.5);
+    }
+    if (p.markings === 'country') return -p.width / 4;
+    return 0;
+  }
+
+  /** Starts a soft glide back onto the road. */
+  startRecover(world: World): void {
+    if (this.recover) return;
+    const ph = this.phys;
+    world.road.project(ph.x, ph.z, this.hint, this.proj);
+    const u1 = this.laneCentre(Math.max(-this.rp.width / 2, Math.min(this.rp.width / 2, this.proj.u)));
+    this.recover = {
+      t: 0,
+      dur: 1.4,
+      x0: ph.x,
+      z0: ph.z,
+      h0: ph.heading,
+      y0: this.y,
+      s1: this.proj.s + 12,
+      u1,
+      speed: Math.min(Math.max(ph.vx, 0), 22),
+    };
+  }
+
+  /** Surface grip and rolling drag at lateral offset u. */
+  private surface(u: number, wet: number): [number, number] {
+    const p = this.rp;
+    const a = Math.abs(u);
+    const w2 = p.width / 2;
+    const kerb = w2 + (p.kerbs ? 1.2 : 0);
+    let g: number, d: number;
+    if (a <= w2) [g, d] = [1, 0];
+    else if (a <= kerb) [g, d] = [0.95, 0.004];
+    else if (a <= kerb + p.shoulder) [g, d] = p.markings === 'highway' ? [0.95, 0.002] : [0.72, 0.03];
+    else [g, d] = [0.6, 0.05];
+    return [g * wet, d];
+  }
+
+  /** Returns the strongest wall impulse this step (for sound / shake). */
+  step(dt: number, ctl: Controls, assists: Assists, world: World, wet: number): number {
+    this.savePrev();
+    const ph = this.phys;
+    const road = world.road;
+
+    if (this.recover) {
+      const r = this.recover;
+      r.t += dt;
+      const k = smoothstep(0, 1, r.t / r.dur);
+      const target = road.toWorld(r.s1, r.u1);
+      ph.x = lerp(r.x0, target.x, k);
+      ph.z = lerp(r.z0, target.z, k);
+      ph.heading = lerpAngle(r.h0, target.h, k);
+      this.y = lerp(r.y0, target.y, k) + Math.sin(k * Math.PI) * 0.6;
+      ph.vx = ph.vy = ph.r = 0;
+      if (r.t >= r.dur) {
+        ph.reset(target.x, target.z, target.h, r.speed);
+        this.hint = Math.floor(r.s1 / 2);
+        this.recover = null;
+      }
+      this.updateObb();
+      return 0;
+    }
+
+    road.project(ph.x, ph.z, this.hint, this.proj);
+    this.hint = this.proj.i;
+    const pr = this.proj;
+    const ch = Math.cos(pr.h);
+    const sh = Math.sin(pr.h);
+    for (let k = 0; k < 4; k++) {
+      const w = ph.wheels[k];
+      const u = pr.u + (w.wx - ph.x) * ch - (w.wz - ph.z) * sh;
+      const [g, d] = this.surface(u, wet);
+      ph.grip[k] = g;
+      ph.drag[k] = d;
+    }
+
+    // Ground under each wheel: the road surface (slope + banking) where the
+    // wheel is on the paved band, otherwise the exact facets of the terrain
+    // mesh. The body sits on the plane through the four contact points.
+    const t = world.terrain;
+    t.gridStep = TILE / world.quality.tileRes;
+    const bank = road.bank(pr.s);
+    const roadSlope = road.slope(pr.s);
+    const hw = world.road.halfWidth;
+    for (let k = 0; k < 4; k++) {
+      const w = ph.wheels[k];
+      const dx = w.wx - ph.x;
+      const dz = w.wz - ph.z;
+      const u = pr.u + dx * ch - dz * sh;
+      if (Math.abs(u) <= hw) {
+        const along = dx * sh + dz * ch;
+        const kerb = this.rp.kerbs && Math.abs(u) > this.rp.width / 2 ? 0.05 : 0;
+        this.ground[k] = pr.y + roadSlope * along + bank * u + kerb;
+      } else this.ground[k] = t.surfaceAt(w.wx, w.wz);
+    }
+    const g = this.ground;
+    const L = ph.p.wheelbase;
+    const T = ph.p.track;
+    const front = (g[0] + g[1]) / 2;
+    const rear = (g[2] + g[3]) / 2;
+    const slope = (front - rear) / L;
+    const side = (g[0] + g[2] - g[1] - g[3]) / 2 / T;
+    // Height at the centre of gravity (between the axles, by weight distribution).
+    this.y = rear + (front - rear) * ((L - ph.p.cgToFront) / L);
+    // Smooth the attitude a little so facet edges do not make the car twitch.
+    const k = dampFactor(12, dt);
+    this.groundPitch += (Math.atan(slope) - this.groundPitch) * k;
+    this.groundRoll += (Math.atan(side) - this.groundRoll) * k;
+    ph.slope = Math.tan(this.groundPitch);
+    this.sideSlope = Math.tan(this.groundRoll);
+    // Each wheel drops or rises to its own contact point (twisted ground).
+    const xs = [ph.p.cgToFront, ph.p.cgToFront, ph.p.cgToFront - L, ph.p.cgToFront - L];
+    const ys = [T / 2, -T / 2, T / 2, -T / 2];
+    for (let i = 0; i < 4; i++) {
+      const plane = this.y + slope * xs[i] + side * ys[i];
+      this.wheelDrop[i] = clamp(g[i] - plane, -0.15, 0.15);
+    }
+    // Vertical curvature (crests and dips) from the smooth ground, not the facets.
+    if (Math.abs(pr.u) <= hw) {
+      const along = Math.cos(ph.heading - pr.h);
+      ph.vertCurv = road.vertCurv(pr.s) * along * along;
+    } else {
+      const fx = Math.sin(ph.heading);
+      const fz = Math.cos(ph.heading);
+      const mid = t.heightAt(ph.x, ph.z);
+      ph.vertCurv = (t.heightAt(ph.x + fx * 3, ph.z + fz * 3) - 2 * mid + t.heightAt(ph.x - fx * 3, ph.z - fz * 3)) / 9;
+    }
+
+    ph.bank = this.sideSlope;
+
+    const sub = dt / SUBSTEPS;
+    for (let i = 0; i < SUBSTEPS; i++) ph.step(sub, ctl, assists);
+    this.distance += Math.max(0, ph.vx) * dt;
+    this.updateObb();
+    return this.rp.rails ? this.rails() : 0;
+  }
+
+  /** Guard rails: resolve each body corner that crosses a rail like a wall contact. */
+  private rails(): number {
+    const p = this.rp;
+    const railU = p.width / 2 + p.shoulder - 0.45;
+    const ph = this.phys;
+    const pr = this.proj;
+    const ch = Math.cos(pr.h);
+    const sh = Math.sin(pr.h);
+    corners(this.obb, this.cs);
+    let maxJ = 0;
+    for (const side of [1, -1]) {
+      let worst = 0;
+      let wx = 0, wz = 0;
+      for (let k = 0; k < 4; k++) {
+        const cx = this.cs[k * 2], cz = this.cs[k * 2 + 1];
+        const u = pr.u + (cx - ph.x) * ch - (cz - ph.z) * sh;
+        const pen = side * u - railU;
+        if (pen > worst) {
+          worst = pen;
+          wx = cx;
+          wz = cz;
+        }
+      }
+      if (worst <= 0) continue;
+      const nx = ch * side, nz = -sh * side;
+      const b = this.body;
+      b.x = ph.x; b.z = ph.z; b.vx = ph.velX; b.vz = ph.velZ; b.w = ph.r;
+      const j = resolveContact(b, staticBody(wx + nx, wz + nz), wx, wz, nx, nz, 0.15, 0.3);
+      ph.setWorldVelocity(b.vx, b.vz);
+      ph.r = b.w;
+      ph.x -= nx * worst;
+      ph.z -= nz * worst;
+      maxJ = Math.max(maxJ, j);
+    }
+    if (maxJ > 0) this.updateObb();
+    return maxJ;
+  }
+
+  /** Writes the interpolated pose into the visual. */
+  render(alpha: number): void {
+    const ph = this.phys;
+    const x = lerp(this.prev.x, ph.x, alpha);
+    const z = lerp(this.prev.z, ph.z, alpha);
+    const h = lerpAngle(this.prev.h, ph.heading, alpha);
+    const y = lerp(this.prev.y, this.y, alpha);
+    // The chassis (and wheels) lie on the ground plane; the body adds its suspension motion.
+    this.visual.setPose(x, y, z, h, ph.roll, ph.pitch, this.groundRoll, -this.groundPitch);
+    this.visual.body.position.y = ph.heave;
+    this.visual.setWheels(ph.steer, ph.wheels.map((w) => w.spin), this.wheelDrop);
+  }
+
+  setBrakeLight(on: boolean): void {
+    this.tailMat.color.setScalar(on ? 1 : 0.55);
+  }
+
+  dispose(): void {
+    this.visual.dispose();
+    this.tailMat.dispose();
+  }
+}
