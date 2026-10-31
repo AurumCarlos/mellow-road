@@ -44,6 +44,25 @@ export interface RoadParams {
   kerbRadius?: number;
 }
 
+/** Sound character of an engine (plain data: the audio code reads it, the mode config does not depend on it). */
+export interface EngineSound {
+  /** Synth: cylinder count (sets the firing frequency) and brightness (0..1). */
+  cylinders: number;
+  brightness: number;
+  /** Level of the dry crack of an upshift (0 = none). */
+  shiftCrack: number;
+  /** Centre of that crack (Hz): high rings narrow and metallic, low sounds soft. */
+  crackTone: number;
+  /** How far the engine sound dips while an upshift cuts the drive (0..1). */
+  shiftDip: number;
+  /** Strength of the throttle blip heard on a downshift (0..1). */
+  blip: number;
+  /** Level of the pops and crackles after a lift-off at high revs (0 = none, 1 = a tuned drift car). */
+  pops: number;
+  /** Rate (Hz) at which the rev limiter chops the sound. */
+  limiterHz: number;
+}
+
 export interface EngineParams {
   /** [rpm, torque N·m] points, linearly interpolated. */
   torqueCurve: [number, number][];
@@ -51,8 +70,8 @@ export interface EngineParams {
   redlineRpm: number;
   /** Engine braking torque (N·m) at redline with closed throttle. */
   engineBrake: number;
-  /** Synth character. */
-  sound: { cylinders: number; brightness: number };
+  /** Sound character: synth, gearshifts, overrun pops, rev limiter. */
+  sound: EngineSound;
 }
 
 export interface CarParams {

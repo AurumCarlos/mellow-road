@@ -1,12 +1,10 @@
+import { EngineFx, type EngineFxFrame, type SoundEventCounts } from './engineFx';
 import { clamp } from './math';
 
-export interface AudioFrame {
-  rpm: number;
-  throttle: number;
+/** The driven car's state for a frame, plus what the rest of the mix needs. */
+export interface AudioFrame extends EngineFxFrame {
   speed: number;
   slide: number;
-  cylinders: number;
-  brightness: number;
   /** Recorded engine bank to play (a key of ENGINE_BANKS); the synth is used without one. */
   bank: string;
   active: boolean;
@@ -91,6 +89,14 @@ const CHORDS = [
  * in until they load, or if they cannot). Tyres = a looped recorded squeal
  * (filtered noise until it loads), wind = filtered noise, impacts = a short pitched-down sine with a noise burst. The context is
  * created on the first user gesture, as browsers require.
+ *
+ * Drivetrain events come from the car's EngineFx: a band-passed noise crack
+ * on upshifts with a dip of the engine while the drive is cut, a throttle
+ * blip on downshifts, salvos of exhaust pops after a high-rev lift-off, and
+ * a square-wave chop of the engine bus on the rev limiter. Their strength
+ * comes from the mode's EngineSound. The driven car's engine bus and
+ * one-shots meet in its own output node (`carOut`), the place where a
+ * spatialiser per car will go when other cars are heard.
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -116,6 +122,16 @@ export class AudioEngine {
   private bank = '';
   private layers: { src: AudioBufferSourceNode; gain: GainNode; loop: EngineLoop }[] = [];
   private squeal: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
+  /** Bright noise for the cracks and pops (the shared noise is too dark). */
+  private white!: AudioBuffer;
+  /** Output of the driven car (engine bus + its one-shots), into the master. */
+  private carOut!: GainNode;
+  /** Engine bus (synth + recordings): the shift dip and the limiter chop act here. */
+  private engBus!: GainNode;
+  private chopLfo!: OscillatorNode;
+  private chopDepth!: GainNode;
+  /** Gearbox and exhaust sounds of the driven car. */
+  private car = new EngineFx();
 
   get ready(): boolean {
     return this.ctx !== null;
@@ -154,14 +170,30 @@ export class AudioEngine {
       b = 0.97 * b + 0.03 * (Math.random() * 2 - 1);
       data[i] = b * 6;
     }
+    this.white = ctx.createBuffer(1, ctx.sampleRate / 2, ctx.sampleRate);
+    const w = this.white.getChannelData(0);
+    for (let i = 0; i < w.length; i++) w[i] = Math.random() * 2 - 1;
 
     // Engine
+    this.carOut = ctx.createGain();
+    this.carOut.connect(this.master);
+    this.car.connect(ctx, this.white, this.carOut);
+    this.engBus = ctx.createGain();
+    this.engBus.connect(this.carOut);
+    // Rev limiter: a square LFO added to the bus gain, silent until it gets a depth.
+    this.chopLfo = ctx.createOscillator();
+    this.chopLfo.type = 'square';
+    this.chopLfo.frequency.value = 20;
+    this.chopDepth = ctx.createGain();
+    this.chopDepth.gain.value = 0;
+    this.chopLfo.connect(this.chopDepth).connect(this.engBus.gain);
+    this.chopLfo.start();
     this.engFilter = ctx.createBiquadFilter();
     this.engFilter.type = 'lowpass';
     this.engFilter.Q.value = 0.8;
     this.engGain = ctx.createGain();
     this.engGain.gain.value = 0;
-    this.engFilter.connect(this.engGain).connect(this.master);
+    this.engFilter.connect(this.engGain).connect(this.engBus);
     const types: OscillatorType[] = ['sawtooth', 'square', 'sawtooth', 'triangle'];
     const gains = [0.5, 0.28, 0.12, 0.35];
     for (let i = 0; i < types.length; i++) {
@@ -181,7 +213,7 @@ export class AudioEngine {
     this.smpFilter.Q.value = 0.5;
     this.smpGain = ctx.createGain();
     this.smpGain.gain.value = 0;
-    this.smpFilter.connect(this.smpGain).connect(this.master);
+    this.smpFilter.connect(this.smpGain).connect(this.engBus);
     void this.loadSamples(ctx);
 
     const noiseSrc = (filter: BiquadFilterNode, gain: GainNode) => {
@@ -290,39 +322,58 @@ export class AudioEngine {
     this.music = on;
   }
 
+  /** Sound events of the driven car since the last `resetEvents()` (a copy). */
+  get eventCounts(): SoundEventCounts {
+    return this.car.counts;
+  }
+
+  resetEvents(): void {
+    this.car.resetCounts();
+  }
+
   update(dt: number, f: AudioFrame): void {
     const ctx = this.ctx;
+    // Events are detected even before the context exists, so the counters stay meaningful.
+    const audible = ctx !== null && f.active && this.volume > 0 && ctx.state === 'running';
+    const shape = f.active ? this.car.update(dt, f, audible) : this.car.idle(f.throttle);
     if (!ctx) return;
     const t = ctx.currentTime;
     const tc = 0.05;
     const on = f.active ? 1 : 0;
-    const fire = (f.rpm / 60) * (f.cylinders / 2);
+    const snd = f.sound;
+    // Sound throttle: a downshift blip briefly opens the engine up.
+    const th = shape.throttle;
+    this.chopLfo.frequency.setTargetAtTime(snd.limiterHz, t, 0.05);
+    this.chopDepth.gain.setTargetAtTime(shape.chop, t, 0.01);
+    this.engBus.gain.setTargetAtTime(shape.level * (1 - shape.chop), t, 0.012);
+
+    const fire = (f.rpm / 60) * (snd.cylinders / 2);
     const mult = [1, 0.5, 2, 1.01];
     for (let i = 0; i < this.osc.length; i++) this.osc[i].frequency.setTargetAtTime(Math.max(20, fire * mult[i]), t, 0.03);
-    this.oscGain[2].gain.setTargetAtTime(0.06 + f.brightness * 0.16, t, 0.2);
-    this.engFilter.frequency.setTargetAtTime(220 + fire * 1.6 + f.throttle * (700 + 1600 * f.brightness), t, tc);
+    this.oscGain[2].gain.setTargetAtTime(0.06 + snd.brightness * 0.16, t, 0.2);
+    this.engFilter.frequency.setTargetAtTime(220 + fire * 1.6 + th * (700 + 1600 * snd.brightness), t, tc);
 
     const loops = ENGINE_BANKS[f.bank];
     const loaded = !!loops && loops.every((l) => this.samples.has(l.file));
     if ((loaded ? f.bank : '') !== this.bank) this.setBank(ctx, loaded ? f.bank : '');
     const sampled = this.layers.length > 0;
-    this.engGain.gain.setTargetAtTime(sampled ? 0 : on * (0.045 + f.throttle * 0.07), t, tc);
+    this.engGain.gain.setTargetAtTime(sampled ? 0 : on * (0.045 + th * 0.07), t, tc);
     if (sampled) {
       // Equal-power crossfade between the two loops whose firing frequencies bracket the engine's.
-      const x = Math.log(Math.max(f.rpm, 300) * f.cylinders);
+      const x = Math.log(Math.max(f.rpm, 300) * snd.cylinders);
       const pts = this.layers.map((l) => Math.log(l.loop.rpm * l.loop.cyl));
       for (let i = 0; i < this.layers.length; i++) {
         const l = this.layers[i];
         let w: number;
         if (x <= pts[i]) w = i === 0 ? 1 : Math.sin(clamp((x - pts[i - 1]) / (pts[i] - pts[i - 1]), 0, 1) * Math.PI * 0.5);
         else w = i === pts.length - 1 ? 1 : Math.cos(clamp((x - pts[i]) / (pts[i + 1] - pts[i]), 0, 1) * Math.PI * 0.5);
-        const rate = clamp((Math.max(f.rpm, 300) * f.cylinders) / (l.loop.rpm * l.loop.cyl), 0.25, 3);
+        const rate = clamp((Math.max(f.rpm, 300) * snd.cylinders) / (l.loop.rpm * l.loop.cyl), 0.25, 3);
         l.src.playbackRate.setTargetAtTime(rate, t, 0.03);
         l.gain.gain.setTargetAtTime(w, t, 0.04);
       }
       // Off throttle the engine is muffled and quieter; on load it opens up.
-      this.smpFilter.frequency.setTargetAtTime(1200 + f.throttle * (5000 + 6000 * f.brightness), t, tc);
-      this.smpGain.gain.setTargetAtTime(on * SAMPLE_LEVEL * (0.4 + 0.6 * f.throttle), t, tc);
+      this.smpFilter.frequency.setTargetAtTime(1200 + th * (5000 + 6000 * snd.brightness), t, tc);
+      this.smpGain.gain.setTargetAtTime(on * SAMPLE_LEVEL * (0.4 + 0.6 * th), t, tc);
     }
 
     const sp = clamp(f.speed / 70, 0, 1.6);

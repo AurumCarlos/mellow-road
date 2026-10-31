@@ -210,6 +210,7 @@ export class Game {
     this.hud.setVisible(true);
     this.touch?.setVisible(true);
     this.audio.init();
+    this.audio.resetEvents();
     if (s.circuit) {
       this.hud.showHint(`${s.circuit.name} · out lap, the timer starts at the line`, 6);
       return;
@@ -463,8 +464,10 @@ export class Game {
       throttle: ph.throttleOut,
       speed: ph.speed,
       slide,
-      cylinders: s.mode.car.engine.sound.cylinders,
-      brightness: s.mode.car.engine.sound.brightness,
+      gear: ph.gearbox.gear,
+      shifting: ph.gearbox.shifting,
+      redlineRpm: s.mode.car.engine.redlineRpm,
+      sound: s.mode.car.engine.sound,
       bank: s.mode.id,
       active: this.state === 'drive',
     });
@@ -508,6 +511,8 @@ export class Game {
       track: s?.circuit?.id ?? null,
       lap: s?.lap ? { laps: s.lap.laps, current: s.lap.current, last: s.lap.last, best: s.lap.best, valid: s.lap.valid } : null,
       traffic: s?.traffic?.count ?? 0,
+      // Gearshift / overrun / limiter events since the start of the drive, and pops played.
+      soundEvents: this.audio.eventCounts,
       drawCalls: info.render.calls,
       triangles: info.render.triangles,
       geometries: info.memory.geometries,

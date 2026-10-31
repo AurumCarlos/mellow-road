@@ -68,7 +68,8 @@ export const highway: ModeConfig = {
       idleRpm: 800,
       redlineRpm: 6700,
       engineBrake: 60,
-      sound: { cylinders: 4, brightness: 0.45 },
+      // Road car: soft clutchy shifts, barely a pop.
+      sound: { cylinders: 4, brightness: 0.45, shiftCrack: 0.25, crackTone: 900, shiftDip: 0.35, blip: 0.4, pops: 0.08, limiterHz: 15 },
     },
     gears: [3.5, 2.1, 1.45, 1.1, 0.87, 0.72],
     reverseRatio: 3.3,

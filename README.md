@@ -8,7 +8,7 @@ A zen 3D driving game in the browser: an endless, procedurally generated road, w
 
 You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suzuka, Interlagos…) with any of the three cars. Just pick the track in the menu. On a circuit, a lap timer is shown.
 
-TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised.
+TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised. So is the rhythm of the drivetrain, in WebAudio: a dry crack and a dip of the engine on each upshift, a throttle blip on downshifts, pops and crackles when you lift off at high revs, and the chop of the rev limiter. Each mode sets their strength (metallic and short on the F1, loud pops on the drift car, soft on the road car).
 
 ## Commands
 
@@ -17,7 +17,7 @@ npm install
 npm run dev      # runs the game at http://localhost:5173
 npm run build    # type-checks, then builds dist/
 npm run preview  # serves the build
-npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road)
+npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road, engine sound events)
 npm run lint
 ```
 
@@ -165,11 +165,11 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 
 ```
 src/
-  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, RNG/noise, maths, settings
+  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings
   world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system
-  modes/     one config per mode (road, car, traffic, camera)
+  modes/     one config per mode (road, car and its sound, traffic, camera)
   world/circuit*.ts, lapTimer.ts   real circuits: data, lap building, dressing, timer
   ui/        menu, HUD, settings panel, touch controls, styles
   game.ts    orchestration
@@ -187,4 +187,4 @@ At medium quality, measured in the development browser:
 
 Low quality reduces view distance and tree density, and turns off shadows.
 
-For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count.
+For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count, and `soundEvents`: the upshifts, downshifts, high-rev lift-offs (`overrun`) and rev-limiter hits detected since the drive started, plus the exhaust pops actually played (none when the sound is muted).

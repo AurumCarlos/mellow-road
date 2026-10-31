@@ -66,7 +66,8 @@ export const f1: ModeConfig = {
       idleRpm: 4000,
       redlineRpm: 12800,
       engineBrake: 120,
-      sound: { cylinders: 6, brightness: 1 },
+      // Seamless-shift crack, short and metallic; some overrun crackle.
+      sound: { cylinders: 6, brightness: 1, shiftCrack: 0.8, crackTone: 4200, shiftDip: 0.5, blip: 0.9, pops: 0.5, limiterHz: 24 },
     },
     gears: [13, 11, 9.4, 8.1, 7, 6.1, 5.3, 4.7],
     reverseRatio: 12,
