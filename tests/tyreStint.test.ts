@@ -35,7 +35,7 @@ function run(id: keyof typeof TARGETS): Run {
     let warmup = Infinity;
     const laps = stint(TRACK, tyres, {
       laps: TARGETS[id].laps,
-      onStep: (t, s, set) => {
+      onStep: (s, set) => {
         felt += (set.temperature - felt) / (240 * 10);
         if (warmup === Infinity && felt >= set.compound.window[0]) warmup = s / lapLength;
       },

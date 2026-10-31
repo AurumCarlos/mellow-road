@@ -3,21 +3,24 @@ import { AudioEngine } from './core/audio';
 import { Input } from './core/input';
 import { Loop } from './core/loop';
 import { clamp, G, KMH, wrapAngle } from './core/math';
-import { loadBestLap, loadSettings, QUALITY_PRESETS, saveBestLap, saveSettings, type Settings } from './core/settings';
-import { MODES } from './modes';
+import { tyreWearScale, type RaceRules } from './core/raceRules';
+import { loadBestLap, loadRaceRules, loadSettings, QUALITY_PRESETS, saveBestLap, saveRaceRules, saveSettings, type Settings } from './core/settings';
+import { MODES, startCompound } from './modes';
 import type { ModeConfig, ModeId } from './modes/types';
 import { Traffic } from './traffic/traffic';
 import { GamepadNav } from './ui/gamepadNav';
 import { Hud } from './ui/hud';
 import { Minimap } from './ui/minimap';
-import { Menu } from './ui/menu';
+import { Menu, type RaceChoice } from './ui/menu';
 import { SettingsPanel } from './ui/settingsPanel';
 import { TouchControls } from './ui/touch';
+import { TyreWidget } from './ui/tyreWidget';
 import { createCarMaterials, type CarMaterials } from './vehicle/carModel';
 import type { Assists, Controls } from './vehicle/carPhysics';
 import { ChaseCamera } from './vehicle/chaseCamera';
 import { SkidMarks, Smoke } from './vehicle/effects';
 import { Player } from './vehicle/player';
+import { TyreSet, TYRE_COMPOUNDS } from './vehicle/tyreWear';
 import { raceHour } from './world/circuit';
 import { CIRCUITS, type CircuitData } from './world/circuitData';
 import { formatLap, LapTimer } from './world/lapTimer';
@@ -42,6 +45,8 @@ interface Session {
   line: RacingLine | null;
   /** Arc length at the previous step (lap timing). */
   prevS: number;
+  /** Last crossing of the line written to the tyres' history (lap index). */
+  lastLine: number;
 }
 const IDLE: Controls = { steer: 0, throttle: 0, brake: 0, handbrake: 1 };
 
@@ -61,10 +66,13 @@ export class Game {
   private input = new Input();
   private audio = new AudioEngine();
   private settings: Settings;
+  /** Rules of the race this player hosts (solo: chosen in the menu). */
+  private rules: RaceRules;
   private storageOk = true;
   private menu: Menu;
   private hud: Hud;
   private minimap: Minimap;
+  private tyreWidget: TyreWidget;
   private panel: SettingsPanel;
   private touch: TouchControls | null = null;
   private menuNav: GamepadNav;
@@ -82,6 +90,7 @@ export class Game {
 
   constructor(private container: HTMLElement) {
     this.settings = loadSettings();
+    this.rules = loadRaceRules();
     this.hour = this.settings.hour;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -98,11 +107,12 @@ export class Game {
     this.headlight.target.position.set(0, -0.4, 25);
 
     const ui = document.body;
-    this.menu = new Menu(ui, this.settings.seed, this.settings.track, this.settings.lastMode, (mode, seed, track) =>
-      this.start(mode, seed, track),
+    this.menu = new Menu(ui, this.settings.seed, this.settings.track, this.settings.lastMode, { compound: this.settings.compound, rules: this.rules }, (mode, seed, track, race) =>
+      this.start(mode, seed, track, race),
     );
     this.hud = new Hud(ui);
     this.minimap = new Minimap(ui);
+    this.tyreWidget = new TyreWidget(ui);
     this.panel = new SettingsPanel(ui, this.settings, {
       onChange: (k, v) => this.change(k, v),
       onSeed: (seed) => {
@@ -154,7 +164,8 @@ export class Game {
     const q = QUALITY_PRESETS[this.settings.quality];
     const circuit = CIRCUITS.find((c) => c.id === track) ?? null;
     const world = new World(mode, seed, { viewDist: q.viewDist, tileRes: q.tileRes, treeScale: q.treeScale, shadows: q.shadows }, circuit);
-    const player = new Player(mode, this.carMats);
+    const tyres = new TyreSet(TYRE_COMPOUNDS[startCompound(mode, this.settings.compound)], tyreWearScale(this.rules));
+    const player = new Player(mode, this.carMats, tyres);
     player.place(world, world.spawnS, circuit ? 0 : mode.startLane, 0);
     world.warmup(player.phys.x, player.phys.z, world.spawnS);
     const skids = new SkidMarks();
@@ -172,7 +183,7 @@ export class Game {
     player.visual.root.add(this.headlight, this.headlight.target);
     const lap = circuit ? new LapTimer(world.road.lapLength, loadBestLap(circuit.id, mode.id)) : null;
     const line = circuit ? computeRacingLine(world.road, mode.car) : null;
-    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS, line };
+    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS, line, lastLine: Math.floor(world.spawnS / world.road.lapLength) };
     this.cam.snap();
     player.render(1);
   }
@@ -193,10 +204,15 @@ export class Game {
     this.s = null;
   }
 
-  private start(modeId: ModeId, seed: string, track: string): void {
+  private start(modeId: ModeId, seed: string, track: string, race?: RaceChoice): void {
     this.settings.lastMode = modeId;
     this.settings.seed = seed;
     this.settings.track = track;
+    if (race) {
+      this.settings.compound = race.compound;
+      this.rules = race.rules;
+      saveRaceRules(this.rules);
+    }
     this.persist();
     this.load(modeId, seed, track);
     const s = this.s!;
@@ -379,6 +395,12 @@ export class Game {
     if (Math.abs(pr.u) > s.world.road.halfWidth) lap.invalidate();
     const res = lap.update(dt, s.prevS, pr.s);
     s.prevS = pr.s;
+    // Each crossing of the line (out lap included) closes a lap of the tyres' stint history.
+    const line = Math.floor(pr.s / s.world.road.lapLength);
+    if (line > s.lastLine) {
+      s.lastLine = line;
+      s.player.tyres.recordLap();
+    }
     if (res === 'best') {
       saveBestLap(s.circuit!.id, s.mode.id, lap.best!);
       this.hud.showHint(`New best lap: ${formatLap(lap.best!)}`, 4);
@@ -490,6 +512,10 @@ export class Game {
     // Minimap: only while driving (or paused), hidden with the HUD (H) or in the settings.
     this.minimap.setVisible(this.state !== 'menu' && !this.hud.hidden && this.settings.showMinimap);
     this.minimap.draw(s.world.road, pr.s, ph.x, ph.z, ph.heading, ph.speed, s.mode.car);
+    // Tyres: on circuits, for cars whose tyres live (several compounds); hidden with the HUD.
+    const tyresShown = this.state !== 'menu' && !this.hud.hidden && this.settings.showTyres && !!s.circuit && s.mode.compounds.length > 1;
+    this.tyreWidget.setVisible(tyresShown);
+    if (tyresShown) this.tyreWidget.update(dt, s.player.tyres);
 
     this.renderer.render(this.scene, this.cam.camera);
   }
@@ -511,6 +537,7 @@ export class Game {
       track: s?.circuit?.id ?? null,
       lap: s?.lap ? { laps: s.lap.laps, current: s.lap.current, last: s.lap.last, best: s.lap.best, valid: s.lap.valid } : null,
       traffic: s?.traffic?.count ?? 0,
+      tyres: s ? { ...s.player.tyres.serialize(), laps: s.player.tyres.history.length } : null,
       // Gearshift / overrun / limiter events since the start of the drive, and pops played.
       soundEvents: this.audio.eventCounts,
       drawCalls: info.render.calls,

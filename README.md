@@ -48,7 +48,7 @@ In the top right, a small map aligned with the direction of travel shows the roa
 
 ## Settings (Esc)
 
-Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap.
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator.
 
 Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
 
@@ -87,6 +87,36 @@ These figures are checked by `tests/vehicle.test.ts`.
 | F1 | 1 minute entering corners 50 % too fast | 2 to 3 spins | 0 spins, max slip 7 to 11° |
 | Drift | 1 minute at full throttle, a tug of handbrake at corner entry | 15 to 17 spins | 0 spins, 43 to 50 s of sliding |
 | Highway | sharp flick at 90 / 150 / 180 / 200 km/h | spins from 180 | progressive slide of 6 / 9 / 14 / 17° |
+
+### Tyres
+
+`src/vehicle/tyreWear.ts` gives each tyre a **surface** and a **carcass** temperature and a **wear** level. It is plain simulation code (no three, no DOM, no randomness) stepped at the 240 Hz physics rate, so it is deterministic and frame-rate independent.
+
+- **Heat**: the sliding power of the contact patch, P = |Fx·v_slip,x| + |Fy·v_slip,y|, heats the surface (a share a); carcass flexing adds b·Fz·v. Surface and carcass exchange heat by conduction; the surface loses heat to the air (h0 + h1·v^0.8, so tyres cool on long straights) and to the track (air 25 °C, track 35 °C). Capacities and conductances scale with tread width (F1: 305 mm front, 405 mm rear).
+- **Grip**: useful temperature T = 0.6·T_surface + 0.4·T_carcass. Full grip inside the compound window, smooth Gaussian loss outside (−10 % 40 °C below, −8 % 25 °C above, capped at −25 %). Wear costs 4 % linearly up to the cliff (70 %), then drops to −20 % at 100 %. tyreGrip = compound × temperature × wear, applied in one place: each wheel's μ·Fz in `CarPhysics`.
+- **Wear**: du = k·P·dt·f(T), with f doubling 20 °C above the window: sliding, locking and spinning wear the tyres far more than clean driving.
+- **Sets**: a `TyreSet` (compound + 4 states) belongs to the car (`Player`), not to the physics; `Player.fitTyres(compound)` fits a new set out of the blankets (70 °C), ready for pit stops. It serialises to a few dozen numbers and keeps a per-lap history (mean temperature, wear).
+
+Calibrated values: surface/carcass capacity 320 / 6000 J/K, conduction 1400 W/K, air 6 + 2·v^0.8 W/K, track 12 W/K, a = 0.52, b = 0.0112 (for a 0.3 m tread).
+
+| Compound | Grip | Window | Heat | Thermal inertia | Wear (1/J) |
+| --- | --- | --- | --- | --- | --- |
+| Soft (S, red) | 1.000 | 90–110 °C | 0.96 | 0.9 | 3.4e-8 |
+| Medium (M, yellow) | 0.988 | 95–115 °C | 1.00 | 1.0 | 2.3e-8 |
+| Hard (H, white) | 0.977 | 100–120 °C | 1.04 | 1.5 | 1.6e-8 |
+| Road (highway, drift) | 1 | −100–400 °C | 1 | 1 | 0 |
+
+Measured at Silverstone by `tests/tyreStint.test.ts` (bot of `tests/lapBot.ts` on the ideal line at 95 % of its speeds, slowing with √grip, medium wear):
+
+| Compound | In window after | Cliff (70 % wear) on lap | Early-stint gap |
+| --- | --- | --- | --- |
+| Soft | 0.73 lap | 18 | — |
+| Medium | 1.05 laps | 27 | +0.54 s vs soft |
+| Hard | 1.87 laps | 41 | +0.55 s vs medium |
+
+No surface passes 140 °C in normal driving (about 135 °C peaks); a lock-up passes it within a second. Past the cliff, laps are 2.5 to 4 s off the stint's best.
+
+**Race rules** (`src/core/raceRules.ts`): settings chosen by the host, the same for every car, kept apart from the player's local settings. The first one is **tyre wear**: off, low ×0.5, medium ×1 (default), high ×2, very high ×3. Solo, the player is the host: the start menu shows a **Tyres** section for the F1 (starting compound and tyre wear). On circuits the F1 HUD shows the **tyre indicator** (bottom right): the car from above, each tyre coloured by temperature (blue cold, green in the window, orange then red when overheating), its wear, and the compound letter. It hides with the HUD (H) or from the settings.
 
 ## Traffic and collisions (highway mode)
 
@@ -165,7 +195,7 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 
 ```
 src/
-  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings
+  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings, race rules
   world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system

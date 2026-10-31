@@ -1,4 +1,6 @@
 import type { ModeId } from '../modes/types';
+import type { CompoundId } from '../vehicle/tyreWear';
+import { parseRaceRules, type RaceRules } from './raceRules';
 import type { CamView } from '../vehicle/chaseCamera';
 import type { Weather } from '../world/sky';
 
@@ -28,6 +30,10 @@ export interface Settings {
   showDriftScore: boolean;
   /** Small map of the road just ahead, top right. */
   showMinimap: boolean;
+  /** Tyre temperatures, wear and compound, bottom right (F1 on a circuit). */
+  showTyres: boolean;
+  /** Compound the player starts on, when the car offers it. */
+  compound: CompoundId;
   /** Ideal line drawn on circuits: off, through corners and braking zones only, or all round. */
   racingLine: 'off' | 'corners' | 'full';
   lastMode: ModeId;
@@ -52,6 +58,8 @@ export const DEFAULT_SETTINGS: Settings = {
   showStats: false,
   showDriftScore: false,
   showMinimap: true,
+  showTyres: true,
+  compound: 'medium',
   racingLine: 'off',
   lastMode: 'highway',
   track: '',
@@ -90,6 +98,25 @@ export const QUALITY_PRESETS: Record<Quality, { viewDist: number; tileRes: numbe
   medium: { viewDist: 700, tileRes: 36, treeScale: 0.8, shadows: true, shadowSize: 1024, pixelRatio: 1.25 },
   high: { viewDist: 950, tileRes: 48, treeScale: 1, shadows: true, shadowSize: 2048, pixelRatio: 2 },
 };
+
+const RULES_KEY = 'route-douce-rules-v1';
+
+/** The rules this player last hosted with (solo, the player is the host). */
+export function loadRaceRules(): RaceRules {
+  try {
+    return parseRaceRules(JSON.parse(window.localStorage.getItem(RULES_KEY) ?? 'null'));
+  } catch {
+    return parseRaceRules(null);
+  }
+}
+
+export function saveRaceRules(rules: RaceRules): void {
+  try {
+    window.localStorage.setItem(RULES_KEY, JSON.stringify(rules));
+  } catch {
+    // Storage unavailable: the rules just last for this session.
+  }
+}
 
 const LAPS_KEY = 'route-douce-laps-v1';
 

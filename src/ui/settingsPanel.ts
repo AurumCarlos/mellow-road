@@ -160,6 +160,7 @@ export class SettingsPanel {
     this.check('showStats', 'Near misses and distance');
     this.check('showDriftScore', 'Drift score');
     this.check('showMinimap', 'Minimap');
+    this.check('showTyres', 'Tyres (F1 on circuits)');
   }
 
   /** Reflects external changes (camera key, hour cycling, seed). */
