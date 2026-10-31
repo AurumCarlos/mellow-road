@@ -4,6 +4,7 @@ import { MODE_ORDER, MODES } from '../modes';
 import type { ModeId } from '../modes/types';
 import { CIRCUITS, type CircuitData } from '../world/circuitData';
 import { CITIES, loadCity } from '../world/cityScenery';
+import { loadTrackside } from '../world/tracksideData';
 import { formatLap } from '../world/lapTimer';
 import { TYRE_COMPOUNDS, type CompoundId } from '../vehicle/tyreWear';
 
@@ -222,8 +223,11 @@ export class Menu {
   /** Updates the place toggle, circuit card and car list for the current choice. */
   private refresh(): void {
     const c = this.onCircuit ? CIRCUITS.find((c) => c.id === this.trackSelect.value) : undefined;
-    // Fetch the circuit's city while the player picks a car, so it is there from the first frame.
-    if (c) void loadCity(c.id);
+    // Fetch the circuit's city and trackside while the player picks a car, so they are there from the first frame.
+    if (c) {
+      void loadCity(c.id);
+      void loadTrackside(c.id);
+    }
     this.endlessBtn.setAttribute('aria-pressed', String(!c));
     this.circuitBtn.setAttribute('aria-pressed', String(!!c));
     this.endlessBox.classList.toggle('hidden', !!c);

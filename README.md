@@ -193,7 +193,20 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 
 ### Trackside data
 
-What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in track coordinates: `s` along the lap, `u` from the centreline on each side. Types and lookups (`surfaceAt`, `barriersNear`, `loadTrackside`) are in `src/world/tracksideData.ts`, with no three.js or DOM so a game server can share them. Not used in game yet. The full details are in the header of `scripts/build-trackside.ts`.
+What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in track coordinates: `s` along the lap, `u` from the centreline on each side. Types and lookups (`surfaceAt`, `barriersNear`, `loadTrackside`) are in `src/world/tracksideData.ts`, with no three.js or DOM so a game server can share them. The full details are in the header of `scripts/build-trackside.ts`.
+
+- **In game**: the ground surfaces (barriers, grandstands and the pit lane are not used yet). The menu starts downloading a circuit's data as soon as it is picked; `World` exposes it as `world.trackside` (null on the endless road, and until it arrives: the game then plays as before and switches over when it lands). Beyond the kerbs, `Player.surface(s, u)` takes the zone under each wheel, else the circuit's natural ground (grass, or sand on the desert circuits; street circuits keep their pavements). The track and kerbs are unchanged, and the rain still scales the grip.
+
+  | Surface | Grip | Rolling drag | Wheels sink |
+  |---|---|---|---|
+  | Tarmac run-off | 0.92 | 0.005 | |
+  | Painted stripes | 0.85 | 0.005 | |
+  | Grass | 0.55 | 0.04 | |
+  | Gravel | 0.45 | 0.8 | 5 cm |
+  | Sand | 0.40 | 1.0 | 7 cm |
+
+  Values in `src/vehicle/surfaceGrip.ts`. Gravel drags far more than the spec's starting 0.30 so that an F1 coasting into a trap at 150 km/h, wheels straight, stops in about 72 m (60 to 80 m, tested; measured 71 m in Monza's Rettifilo trap in game).
+- **Drawn on the ground** (`src/world/tracksideGround.ts`): exactly the zones the physics reads, in the lap's 2 m rows, over the shoulder and draped on the terrain's facets, with a polygon offset so nothing flickers: beige gravel with a light variation, pale sand, a run-off asphalt lighter than the track, green paint (blue and red stripes at Paul Ricard), and grass where the landscape is not already grass. The natural ground is left to the terrain, and street circuits draw nothing beyond their barriers. One mesh for the whole lap, one extra draw call, rebuilt when the quality changes the terrain's grid.
 
 - **Sources**, by priority: manual corrections > OpenStreetMap (© OpenStreetMap contributors, ODbL) > default rules. The rules depend on the circuit's style (classic, modern or street): gravel or painted run-off outside the fast corners, a tarmac run-off at the end of the heavy braking zones, grass (sand in the desert) elsewhere. No data comes from Google, Bing or Esri imagery.
 - **Regenerate**: `node scripts/fetch-trackside-osm.cjs` downloads what is missing into `scripts/trackside/osm/` (versioned, so the build runs offline; delete a file to fetch it again), then `npx vite-node scripts/build-trackside.ts [ids…]` projects everything onto the game's own centreline and writes `src/world/tracksides/<id>.ts`. Regenerate whenever a circuit's centreline changes (a test checks the lap length).
@@ -211,6 +224,7 @@ src/
   traffic/   IDM, SAT, impulses, traffic system
   modes/     one config per mode (road, car and its sound, traffic, camera)
   world/circuit*.ts, lapTimer.ts   real circuits: data, lap building, dressing, timer
+  world/trackside*.ts               what lines the circuits: data (on demand), lookups, ground surfaces
   ui/        menu, HUD, settings panel, touch controls, styles
   game.ts    orchestration
 tests/       Vitest tests of the pure functions
