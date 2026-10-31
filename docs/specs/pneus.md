@@ -1,6 +1,6 @@
 # Cahier des charges : pneus vivants (température, usure, gommes)
 
-Statut : **à valider** · Série 2 · prépare la série 3 (voie des stands et changement de pneus)
+Statut : **validé le 31/10/2026** · Série 2 · prépare la série 3 (voie des stands et changement de pneus)
 
 ## 1. But
 
@@ -12,7 +12,7 @@ On veut :
 - des **gommes** au comportement différent ;
 - un état qui **persiste d'un tour à l'autre** et qui **se remplace au stand** (série 3).
 
-Hors périmètre de ce chantier : pression, graining et cloques, méplats, pneus pluie sur piste mouillée (la piste mouillée est un chantier à part), choix des pneus au stand (série 3).
+Hors périmètre de ce chantier : pression, graining et cloques, méplats, choix des pneus au stand (série 3). **La pluie (piste mouillée, intermédiaires, pneus pluie) est reportée** : la priorité est de peaufiner le cœur du jeu avant d'ajouter des chantiers.
 
 ## 2. Décisions d'architecture
 
@@ -21,7 +21,10 @@ Hors périmètre de ce chantier : pression, graining et cloques, méplats, pneus
 3. **Un seul point d'accroche dans la physique** : `fmax[k] = effectiveMu(tyre, load) · grip[k] · load` ([carPhysics.ts:320](../../src/vehicle/carPhysics.ts:320)) devient `… · tyreGrip[k]`, où `tyreGrip` vient de l'état du pneu. Après le calcul des forces, la physique fournit à chaque pneu ce qu'il faut pour chauffer : forces `fx`, `fy`, vitesses de glissement longitudinale (`ω·R − v_l`) et latérale (`v_t`), charge, vitesse.
 4. **Les gommes sont des données**, comme les modes : une table `TYRE_COMPOUNDS` (id, nom, couleur, facteur de grip, fenêtre de température, coefficients thermiques, vitesse d'usure, début de la falaise).
 5. **Les autres modes ne changent pas.** Autoroute et drift reçoivent une gomme « route » à fenêtre très large et usure quasi nulle : tous les tests existants doivent passer sans modifier leurs seuils.
-6. **L'usure se règle** comme dans les jeux F1 : « Usure des pneus » = désactivée / réaliste / accélérée ×3. Ça sert aussi à tester une course sans rouler 50 tours.
+6. **L'usure est un réglage de la partie, choisi par l'hôte**, pas une préférence du joueur : en multijoueur, tout le monde doit rouler avec les mêmes règles.
+   - « Usure des pneus » = désactivée / faible (×0,5) / **moyenne (×1, par défaut)** / forte (×2) / très forte (×3). La valeur par défaut donne les durées de vie du §4.
+   - Ces réglages vivent dans un objet **règles de la partie** (`RaceRules`, sérialisable), séparé des préférences locales de `src/core/settings.ts`. En solo, le joueur est l'hôte : il les choisit dans le menu avant de rouler. La météo y prendra place plus tard.
+   - Le niveau « très forte » sert aussi à tester une course sans rouler 50 tours.
 
 ## 3. Modèle physique (point de départ, à calibrer)
 
@@ -57,10 +60,7 @@ Pour chaque pneu, à chaque pas de la physique :
 | Tendre | rouge | 1,000 | 90 – 110 | 15 – 20 tours | < 1 tour |
 | Medium | jaune | ≈ 0,990 | 95 – 115 | 25 – 30 tours | ≈ 1 tour |
 | Dure | blanc | ≈ 0,980 | 100 – 120 | 35 – 45 tours | 1,5 – 2 tours |
-| Intermédiaire | vert | voir chantier pluie | | | |
-| Pluie | bleu | voir chantier pluie | | | |
-
-\* En F1, avec l'usure « réaliste », pour le pilote simulé des tests qui suit la trajectoire idéale à 95 % sur un circuit moyen (Silverstone ou Barcelone).
+\* En F1, avec l'usure « moyenne » (par défaut), pour le pilote simulé des tests qui suit la trajectoire idéale à 95 % sur un circuit moyen (Silverstone ou Barcelone).
 
 Écarts visés en début de relais : tendre plus rapide que medium de 0,5 à 0,8 s au tour, medium plus rapide que dure de 0,4 à 0,6 s. Une fois la falaise passée, on perd 2 s au tour et plus.
 
@@ -100,4 +100,4 @@ Une seule session si possible, dans cet ordre de commits :
 1. le module pur, la table des gommes et les tests unitaires ;
 2. le branchement dans `CarPhysics` et `Player`, et les tests de non-régression ;
 3. le calibrage sur circuit (tests 2 à 4) ;
-4. l'indicateur dans le HUD, le réglage d'usure, la gomme de départ dans le menu, le README.
+4. l'indicateur dans le HUD, les règles de la partie (`RaceRules` : niveau d'usure), la gomme de départ dans le menu, le README.
