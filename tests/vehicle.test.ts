@@ -106,6 +106,43 @@ describe('gearbox', () => {
     expect(onLimiter).toBeLessThan(0.05);
   });
 
+  it('the F1 automatic chains its downshifts under full braking', () => {
+    // Full braking from 300 to 90 km/h: each downshift comes as soon as the
+    // revs drop below downshiftRpm, so the engine stays high in its range
+    // instead of sagging towards idle while the anti-hunting delay runs.
+    const p = f1.car;
+    const car = new CarPhysics(p);
+    car.reset(0, 0, 0, 300 / 3.6);
+    car.gearbox.gear = 8;
+    car.rpm = car.gearbox.wheelRpm(car.vx);
+    const shifts: string[] = [];
+    let prev = car.gearbox.gear;
+    let lowest = Infinity;
+    let late = 0;
+    let t90 = -1;
+    run(car, 4, () => ({ brake: t90 < 0 ? 1 : 0 }), {}, (t) => {
+      if (t90 >= 0) return;
+      const gb = car.gearbox;
+      if (gb.gear !== prev) shifts.push(`${gb.gear}@${t.toFixed(2)}s`);
+      prev = gb.gear;
+      if (car.vx * 3.6 <= 90) t90 = t;
+      const driven = ((car.wheels[2].omega + car.wheels[3].omega) / 2) * p.wheelRadius;
+      const rpm = gb.wheelRpm(driven);
+      // Last useful gear: no lower gear left that stays under the redline.
+      const canDown = gb.gear > 1 && gb.rpmInGear(driven, gb.gear - 1) < p.engine.redlineRpm;
+      if (canDown && !gb.shifting) {
+        lowest = Math.min(lowest, car.rpm);
+        if (rpm < p.downshiftRpm) late += DT;
+      }
+    });
+    console.log('F1 braking 300 to 90 km/h:', t90.toFixed(2), 's, gears', shifts.join(' '), '| lowest rpm', lowest.toFixed(0), '| late', late.toFixed(3), 's');
+    expect(t90).toBeGreaterThan(0);
+    expect(shifts.length).toBeGreaterThanOrEqual(5);
+    expect(lowest).toBeGreaterThan(7500);
+    // Each downshift is taken within a couple of physics steps of becoming due.
+    expect(late).toBeLessThan(0.05);
+  });
+
   it('the drift car does not hunt between gears on a wheelspinning launch', () => {
     const car = new CarPhysics(drift.car);
     car.reset(0, 0, 0, 0);
