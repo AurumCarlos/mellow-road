@@ -80,7 +80,7 @@ for (const f of g.features) {
     firstGp: p.firstgp,
     startAt: trace ? 0 : START[p.id] ?? 0,
     origin: [a[0], a[1]],
-    smooth: trace ? 2.5 : 5,
+    smooth: trace ? 4 : 5,
     pts: trace ? trace.pts : pts,
     width: trace?.width ?? null,
   });
