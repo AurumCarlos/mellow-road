@@ -49,8 +49,8 @@ export const drift: ModeConfig = {
     track: 1.55,
     cgHeight: 0.45,
     wheelRadius: 0.32,
-    front: { B: 10, C: 1.6, E: 0.2, mu: 1.15, loadSens: 0.1, nominalLoad: 2550, kappaPeak: 0.1, relax: 0.4, slideFloor: 0.78 },
-    rear: { B: 9, C: 1.45, E: 0.3, mu: 1.0, loadSens: 0.1, nominalLoad: 3830, kappaPeak: 0.12, relax: 0.4, slideFloor: 0.8 },
+    front: { B: 10, C: 1.6, E: 0.2, mu: 1.15, loadSens: 0.1, nominalLoad: 2550, kappaPeak: 0.1, relax: 0.4, slideFloor: 0.78, width: 0.235 },
+    rear: { B: 9, C: 1.45, E: 0.3, mu: 1.0, loadSens: 0.1, nominalLoad: 3830, kappaPeak: 0.12, relax: 0.4, slideFloor: 0.8, width: 0.265 },
     rollDistFront: 0.55,
     dragArea: 0.7,
     liftArea: 0.1,
@@ -101,4 +101,6 @@ export const drift: ModeConfig = {
   startSpeedKmh: 50,
   startLane: -2.2,
   assistScale: 1.3,
+  // Road tyres: no temperature window to find, no wear.
+  compounds: ['road'],
 };

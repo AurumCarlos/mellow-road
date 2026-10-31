@@ -94,9 +94,6 @@ export const TYRE_COMPOUNDS: Readonly<Record<CompoundId, TyreCompound>> = {
   road: { id: 'road', name: 'Road', letter: 'R', color: '#9aa0a6', grip: 1, window: [-100, 400], heat: 1, inertia: 1, wear: 0, cliff: 0.7 },
 };
 
-/** The compounds of a Formula 1 weekend, softest first. */
-export const F1_COMPOUNDS: readonly CompoundId[] = ['soft', 'medium', 'hard'];
-
 /** State of one tyre: everything the network needs to send. */
 export interface TyreState {
   /** Surface and carcass temperatures (°C). */

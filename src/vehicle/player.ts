@@ -8,6 +8,7 @@ import { TILE } from '../world/scenery';
 import type { World } from '../world/world';
 import { CarPhysics, type Assists, type Controls } from './carPhysics';
 import { CarVisual, type CarKind, type CarMaterials } from './carModel';
+import { TyreSet, TYRE_COMPOUNDS, type TyreCompound } from './tyreWear';
 
 const SUBSTEPS = 2;
 
@@ -53,12 +54,17 @@ export class Player {
   railGapAt: ((s: number) => boolean) | null = null;
   /** Road profile of the current world (a circuit overrides the mode's own). */
   private rp: RoadParams;
+  private tyreSet: TyreSet;
 
+  /** @param tyres the set fitted at the start (default: a new set of the mode's first compound). */
   constructor(
     readonly mode: ModeConfig,
     mats: CarMaterials,
+    tyres: TyreSet = new TyreSet(TYRE_COMPOUNDS[mode.compounds[0]]),
   ) {
     this.phys = new CarPhysics(mode.car);
+    this.tyreSet = tyres;
+    this.phys.tyres = tyres;
     const kind: CarKind = mode.car.style === 'f1' ? 'f1' : mode.car.style === 'drift' ? 'drift' : 'sedan';
     this.visual = new CarVisual(kind, mode.car.color, mats, true, this.tailMat);
     const b = mode.car.body;
@@ -66,6 +72,21 @@ export class Player {
     this.body.invMass = 1 / mode.car.mass;
     this.body.invInertia = 1 / mode.car.inertia;
     this.rp = mode.road;
+  }
+
+  /** The tyres on the car: temperature, wear and compound of each wheel. */
+  get tyres(): TyreSet {
+    return this.tyreSet;
+  }
+
+  /**
+   * Fits a new set of a compound, fresh out of the blankets, under the same
+   * race wear level (the pit stop's tyre change). The physics is untouched.
+   */
+  fitTyres(compound: TyreCompound): TyreSet {
+    this.tyreSet = new TyreSet(compound, this.tyreSet.wearScale);
+    this.phys.tyres = this.tyreSet;
+    return this.tyreSet;
   }
 
   /** Offset of the body centre from the CG (the CG sits between the axles). */
