@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { hashString } from '../core/rng';
+import { f1 } from '../modes/f1';
 import type { ModeConfig } from '../modes/types';
 import { buildLap, circuitRoad } from './circuit';
+import { brakeBoards } from './brakeBoards';
 import { buildCircuitDecor } from './circuitDecor';
 import { buildCity, loadCity, loadedCity, seaTest, type CityData } from './cityScenery';
 import type { CircuitData } from './circuitData';
 import { Highway } from './highway';
+import { computeRacingLine } from './racingLine';
 import { DS, RoadPath } from './road';
 import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadMaterials } from './roadMesh';
 import { buildTile, createPropGeometries, TILE, type PropGeometries, type SceneryMaterials, type Tile } from './scenery';
@@ -80,7 +83,9 @@ export class World {
         this.chunks.set(c, chunk);
         this.group.add(chunk.group);
       }
-      this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props);
+      // Brake boards are placed from the F1's speed profile, whatever car is driven.
+      const boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
+      this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards);
       this.group.add(this.decor.group);
       const ready = circuit ? loadedCity(circuit.id) : null;
       if (ready) this.addCity(ready);

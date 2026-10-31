@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { BOARD_HEIGHT, BOARD_WIDTH, boardOffset, type BrakeBoard } from './brakeBoards';
 import { GeomBuilder } from './geom';
 import { DS, type RoadPath } from './road';
 import type { Terrain } from './terrain';
+import { clear } from './trackside';
 
 /** Box aligned with heading h (forward = (sin h, cos h)), centred at (x, y, z). */
 function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along: number, across: number, height: number, color: number): void {
@@ -20,22 +22,44 @@ function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along:
   g.quad(brt, frt, brb, frb, color); // right
 }
 
-/** True when a point is clear of every part of the track except the one around sample `own`. */
-function clear(road: RoadPath, x: number, z: number, own: number, margin: number): boolean {
-  const near = road.samplesInBox(x - margin, z - margin, x + margin, z + margin);
-  for (const i of near) {
-    if (!road.separate(i, own)) continue;
-    if ((road.x(i) - x) ** 2 + (road.z(i) - z) ** 2 < margin * margin) return false;
+/**
+ * Brake marker board facing the oncoming cars: a white panel on a post with
+ * 3, 2 or 1 slanted black bars (150, 100, 50 m), readable without a texture.
+ */
+function brakeBoard(g: GeomBuilder, road: RoadPath, terrain: Terrain, b: BrakeBoard): void {
+  const u = boardOffset(road, b.side);
+  const q = road.toWorld(b.s, u);
+  const ground = terrain.heightAt(q.x, q.z);
+  // Bottom edge clear above the barrier, and above the cockpit's sides in the F1's eye line.
+  const bottom = Math.max(ground, q.y) + 1.5;
+  const mid = bottom + BOARD_HEIGHT / 2;
+  const fx = Math.sin(q.h), fz = Math.cos(q.h);
+  const lx = Math.cos(q.h), lz = -Math.sin(q.h);
+  // Post behind the panel, down into the ground (or onto the barrier's foot).
+  const foot = Math.min(ground, q.y) - 0.3;
+  obox(g, q.x + fx * 0.12, (foot + bottom + 0.4) / 2, q.z + fz * 0.12, q.h, 0.12, 0.12, bottom + 0.4 - foot, 0x55595d);
+  obox(g, q.x, mid, q.z, q.h, 0.06, BOARD_WIDTH, BOARD_HEIGHT, 0xf2f2ef);
+  // Bars on the face towards the cars (−forward), slanted, evenly spread over the panel.
+  const face = (a: number, h: number): number[] => [q.x - fx * 0.04 + lx * a, mid + h, q.z - fz * 0.04 + lz * a];
+  const bars = b.distance / 50;
+  const half = BOARD_WIDTH / 2 - 0.1;
+  const thick = 0.14, rise = 0.24;
+  const pitch = (BOARD_HEIGHT - 0.2 - rise) / 3;
+  for (let k = 0; k < bars; k++) {
+    // Centred stack: k-th bar from the top.
+    const c = ((bars - 1) / 2 - k) * pitch;
+    // +u is on the driver's left as they face the board: the bar climbs to the right, like "/".
+    const lo = c - rise / 2, hi = c + rise / 2;
+    g.quad(face(half, lo + thick / 2), face(-half, hi + thick / 2), face(half, lo - thick / 2), face(-half, hi - thick / 2), 0x16171a);
   }
-  return true;
 }
 
 /**
  * Static trackside dressing for a circuit: start/finish gantry, a main
- * grandstand and pit building along the start straight, and pillars under
- * raised sections.
+ * grandstand and pit building along the start straight, brake marker boards
+ * (placements from `brakeBoards`), and pillars under raised sections.
  */
-export function buildCircuitDecor(road: RoadPath, terrain: Terrain, mat: THREE.Material): { group: THREE.Group; dispose(): void } {
+export function buildCircuitDecor(road: RoadPath, terrain: Terrain, mat: THREE.Material, boards: readonly BrakeBoard[] = []): { group: THREE.Group; dispose(): void } {
   const g = new GeomBuilder();
   const p = road.params;
   const edge = road.halfWidth;
@@ -70,6 +94,8 @@ export function buildCircuitDecor(road: RoadPath, terrain: Terrain, mat: THREE.M
     const px = q.x + lx * pit, pz = q.z + lz * pit;
     if (i % 6 === 0 && clear(road, px, pz, i, edge + 6)) obox(g, px + lx * 3, q.y + 2.4, pz + lz * 3, q.h, DS * 6 - 0.4, 7, 5.8, 0xc9ccd1);
   }
+
+  for (const b of boards) brakeBoard(g, road, terrain, b);
 
   // Pillars wherever the track stands clear of the ground (bridges, Monaco's
   // hairpin above the tunnel), but never on a road passing underneath.
