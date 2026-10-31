@@ -84,6 +84,43 @@ describe('gearbox', () => {
     gb.update(0.01, 30, 1, 0, true);
     expect(gb.gear).toBe(2);
   });
+
+  it('the F1 automatic upshifts before the rev limiter, even on short gears', () => {
+    // Full throttle from 60 km/h up to sixth: the anti-hunting delay must not
+    // hold the car on the limiter in the short low gears.
+    const car = new CarPhysics(f1.car);
+    car.reset(0, 0, 0, 60 / 3.6);
+    car.gearbox.gear = 1;
+    const limit = f1.car.engine.redlineRpm * 0.99;
+    let onLimiter = 0;
+    let t6 = -1;
+    run(car, 15, () => ({ throttle: 1 }), {}, (t) => {
+      const gb = car.gearbox;
+      if (t6 >= 0) return;
+      if (gb.gear >= 6) t6 = t;
+      const driven = ((car.wheels[2].omega + car.wheels[3].omega) / 2) * f1.car.wheelRadius;
+      if (gb.gear < gb.count && gb.wheelRpm(driven) >= limit) onLimiter += DT;
+    });
+    console.log('F1 60 km/h to 6th gear:', t6.toFixed(2), 's, time on the limiter', onLimiter.toFixed(2), 's');
+    expect(t6).toBeGreaterThan(0);
+    expect(onLimiter).toBeLessThan(0.05);
+  });
+
+  it('the drift car does not hunt between gears on a wheelspinning launch', () => {
+    const car = new CarPhysics(drift.car);
+    car.reset(0, 0, 0, 0);
+    const shifts: { t: number; up: boolean }[] = [];
+    let prev = car.gearbox.gear;
+    run(car, 6, () => ({ throttle: 1 }), {}, (t) => {
+      const g = car.gearbox.gear;
+      if (g !== prev) shifts.push({ t, up: g > prev });
+      prev = g;
+    });
+    // A round trip is a shift that undoes the previous one.
+    const reversals = shifts.filter((s, i) => i > 0 && s.up !== shifts[i - 1].up).map((s) => s.t);
+    console.log('drift launch shifts:', shifts.map((s) => `${s.up ? '+' : '-'}${s.t.toFixed(2)}`).join(' '));
+    for (let i = 1; i < reversals.length; i++) expect(reversals[i] - reversals[i - 1]).toBeGreaterThan(1);
+  });
 });
 
 describe('highway car', () => {
