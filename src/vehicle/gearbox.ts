@@ -23,8 +23,14 @@ export class Gearbox {
   gear = 1;
   shiftTimer = 0;
   private reverseHold = 0;
-  /** Time left before the automatic gearbox may shift again (prevents hunting). */
+  /**
+   * Time left before the automatic gearbox may downshift again, or upshift
+   * after a downshift (prevents hunting). An upshift right after an upshift
+   * is never held back.
+   */
   private hold = 0;
+  /** True when the last automatic shift was an upshift. */
+  private lastAutoUp = false;
 
   constructor(private p: CarParams) {}
 
@@ -87,16 +93,22 @@ export class Gearbox {
       this.reverseHold += dt;
       if (this.reverseHold > 0.2) this.shiftTo(1);
     } else this.reverseHold = 0;
-    if (this.gear < 0 || this.shifting || this.hold > 0) return;
+    if (this.gear < 0 || this.shifting) return;
     const rpm = this.wheelRpm(vx);
     const before = this.gear;
-    if (rpm > this.p.upshiftRpm && this.gear < this.count) this.shiftTo(this.gear + 1);
-    else if (this.gear > 1) {
+    const held = this.hold > 0;
+    if (rpm > this.p.upshiftRpm && this.gear < this.count) {
+      // Short gears would otherwise sit on the limiter waiting for the hold.
+      if (!held || this.lastAutoUp) this.shiftTo(this.gear + 1);
+    } else if (this.gear > 1 && !held) {
       const down = this.rpmInGear(vx, this.gear - 1);
       // Downshift when low, or kick down under full throttle if it stays in range.
       const kick = throttle > 0.95 && down < this.p.upshiftRpm * 0.75;
       if (rpm < this.p.downshiftRpm || kick) this.shiftTo(this.gear - 1);
     }
-    if (this.gear !== before) this.hold = 0.9;
+    if (this.gear !== before) {
+      this.lastAutoUp = this.gear > before;
+      this.hold = 0.9;
+    }
   }
 }
