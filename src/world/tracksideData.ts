@@ -1,3 +1,4 @@
+import { isDesert } from './circuit';
 import type { TracksideSpot } from './trackside';
 import { TRACKSIDE } from './tracksides/index';
 
@@ -184,6 +185,16 @@ export function surfaceAt(data: TracksideData, s: number, u: number): Surface | 
 }
 
 /**
+ * The ground beyond the kerbs where no zone says: the circuit's landscape,
+ * grass or (in the desert) sand. Null on street circuits, whose pavements
+ * keep the road's own shoulder.
+ */
+export function baseSurface(data: TracksideData): Surface | null {
+  if (data.style === 'street') return null;
+  return isDesert(data.id) ? 'sand' : 'grass';
+}
+
+/**
  * Barriers whose span comes within `reach` metres of arc length s (wrapped),
  * on both sides, each once. Collects into `out` (cleared first).
  */
@@ -206,20 +217,30 @@ export function barriersNear(data: TracksideData, s: number, reach = 10, out: Ba
 // ---------------------------------------------------------------------------
 // Loading.
 
-const loaded = new Map<string, Promise<TracksideData>>();
+const pending = new Map<string, Promise<TracksideData>>();
+const loaded = new Map<string, TracksideData>();
 
 /**
  * Starts (or reuses) the download of a circuit's trackside data; null when
  * the circuit has none. Each circuit is a separate chunk, fetched only when
- * that circuit is picked.
+ * that circuit is picked (the menu starts it as soon as a circuit is chosen).
  */
 export function loadTrackside(id: string): Promise<TracksideData> | null {
   const load = TRACKSIDE[id];
   if (!load) return null;
-  let p = loaded.get(id);
+  let p = pending.get(id);
   if (!p) {
-    p = load().then(unpackTrackside);
-    loaded.set(id, p);
+    p = load().then((packed) => {
+      const data = unpackTrackside(packed);
+      loaded.set(id, data);
+      return data;
+    });
+    pending.set(id, p);
   }
   return p;
+}
+
+/** The circuit's trackside data if it has already been downloaded, else null. */
+export function loadedTrackside(id: string): TracksideData | null {
+  return loaded.get(id) ?? null;
 }

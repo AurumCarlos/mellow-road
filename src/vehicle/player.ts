@@ -5,9 +5,11 @@ import { resolveContact, staticBody, type Body } from '../traffic/impulse';
 import { corners, type OBB } from '../traffic/sat';
 import type { RoadProjection } from '../world/road';
 import { TILE } from '../world/scenery';
+import { baseSurface, surfaceAt, type TracksideData } from '../world/tracksideData';
 import type { World } from '../world/world';
 import { CarPhysics, type Assists, type Controls } from './carPhysics';
 import { CarVisual, type CarKind, type CarMaterials } from './carModel';
+import { SURFACE_GRIP } from './surfaceGrip';
 import { TyreSet, TYRE_COMPOUNDS, type TyreCompound } from './tyreWear';
 
 const SUBSTEPS = 2;
@@ -41,6 +43,10 @@ export class Player {
   private sideSlope = 0;
   /** Ground under each wheel, and the body's ground-following attitude (smoothed). */
   private ground = [0, 0, 0, 0];
+  /** How far each wheel settles into loose ground (gravel, sand). */
+  private sink = [0, 0, 0, 0];
+  /** What lines the circuit (surfaces), once loaded; null on the endless road. */
+  private trackside: TracksideData | null = null;
   private groundPitch = 0;
   private groundRoll = 0;
   /** Vertical travel of each wheel relative to the body plane, for rendering. */
@@ -155,19 +161,27 @@ export class Player {
     };
   }
 
-  /** Surface grip and rolling drag at lateral offset u. */
-  private surface(u: number, wet: number, onRamp = false): [number, number] {
+  /**
+   * Surface grip, rolling drag and sink at (s, u). Beyond the kerbs the
+   * circuit's trackside data decides: its zone there (gravel, run-off…), else
+   * the circuit's natural ground (grass, desert sand). Without data (endless
+   * road, data still loading, street pavements) the road profile does.
+   */
+  private surface(s: number, u: number, wet: number, onRamp = false): [number, number, number] {
     const p = this.rp;
     const a = Math.abs(u);
     const w2 = p.width / 2;
     const kerb = w2 + (p.kerbs ? 1.2 : 0);
     const shoulder = u > 0 ? (p.shoulderLeft ?? p.shoulder) : p.shoulder;
-    let g: number, d: number;
-    if (a <= w2 || onRamp) [g, d] = [1, 0];
+    const ts = this.trackside;
+    const zone = a > kerb && !onRamp && ts ? surfaceAt(ts, s, u) ?? baseSurface(ts) : null;
+    let g: number, d: number, sink = 0;
+    if (zone) ({ grip: g, drag: d, sink } = SURFACE_GRIP[zone]);
+    else if (a <= w2 || onRamp) [g, d] = [1, 0];
     else if (a <= kerb) [g, d] = [0.95, 0.004];
     else if (a <= kerb + shoulder) [g, d] = p.markings === 'highway' ? [0.95, 0.002] : [0.72, 0.03];
     else [g, d] = [0.6, 0.05];
-    return [g * wet, d];
+    return [g * wet, d, sink];
   }
 
   /** Returns the strongest wall impulse this step (for sound / shake). */
@@ -200,12 +214,16 @@ export class Player {
     const pr = this.proj;
     const ch = Math.cos(pr.h);
     const sh = Math.sin(pr.h);
+    this.trackside = world.trackside;
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
-      const u = pr.u + (w.wx - ph.x) * ch - (w.wz - ph.z) * sh;
-      const [g, d] = this.surface(u, wet, world.highway?.layout.rampHeight(pr.s, u) != null);
+      const dx = w.wx - ph.x;
+      const dz = w.wz - ph.z;
+      const u = pr.u + dx * ch - dz * sh;
+      const [g, d, sink] = this.surface(pr.s + dx * sh + dz * ch, u, wet, world.highway?.layout.rampHeight(pr.s, u) != null);
       ph.grip[k] = g;
       ph.drag[k] = d;
+      this.sink[k] = sink;
     }
 
     // Ground under each wheel: the road surface (slope + banking) where the
@@ -228,6 +246,7 @@ export class Player {
         const kerb = this.rp.kerbs && Math.abs(u) > this.rp.width / 2 ? 0.05 : 0;
         this.ground[k] = pr.y + roadSlope * along + bank * u + kerb;
       } else this.ground[k] = t.surfaceAt(w.wx, w.wz);
+      this.ground[k] -= this.sink[k];
     }
     const g = this.ground;
     const L = ph.p.wheelbase;

@@ -469,6 +469,11 @@ export function raceHour(id: string): number {
   return 15;
 }
 const DESERT = new Set(['bh-2002', 'qa-2004', 'ae-2009', 'sa-2021', 'us-2023']);
+
+/** Circuits in the desert: sandy landscape rather than grass. */
+export function isDesert(id: string): boolean {
+  return DESERT.has(id);
+}
 const WIDTH: Record<string, number> = { 'mc-1929': 9, 'az-2016': 10, 'sg-2008': 11, 'sa-2021': 12, 'us-2023': 13 };
 
 /** Road profile and landscape for a circuit, on top of the car mode's own road. */

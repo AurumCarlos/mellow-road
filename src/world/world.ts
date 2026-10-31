@@ -13,6 +13,8 @@ import { DS, RoadPath } from './road';
 import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadMaterials } from './roadMesh';
 import { buildTile, createPropGeometries, TILE, type PropGeometries, type SceneryMaterials, type Tile } from './scenery';
 import { Terrain } from './terrain';
+import { loadedTrackside, loadTrackside, type TracksideData } from './tracksideData';
+import { buildTracksideGround, tracksideGroundMaterial, type TracksideGround } from './tracksideGround';
 
 export interface WorldQuality {
   viewDist: number;
@@ -45,6 +47,16 @@ export class World {
   private decor: { group: THREE.Group; dispose(): void } | null = null;
   /** Real city around a street circuit, loaded on demand. */
   private city: { group: THREE.Group; dispose(): void } | null = null;
+  /**
+   * What lines the circuit (surfaces, barriers, stands, pit lane), for the
+   * simulation as for the renderer: null on the endless road, and on a
+   * circuit until its data has arrived (preloaded from the menu, usually
+   * there from the start).
+   */
+  trackside: TracksideData | null = null;
+  /** Trackside surfaces painted on the ground (gravel, run-offs…). */
+  private tracksideGround: TracksideGround | null = null;
+  private tracksideMat = tracksideGroundMaterial();
   private disposed = false;
   /** Motorway furniture and layout (endless highway only). */
   readonly highway: Highway | null = null;
@@ -87,17 +99,45 @@ export class World {
       const boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
       this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards);
       this.group.add(this.decor.group);
-      const ready = circuit ? loadedCity(circuit.id) : null;
-      if (ready) this.addCity(ready);
-      else {
-        // Not preloaded yet: add it when it arrives, and redo the terrain for its coastline.
-        void (circuit ? loadCity(circuit.id) : null)?.then((data) => {
-          if (this.disposed) return;
+      if (circuit) {
+        // Not preloaded yet: the city comes when it arrives, and the terrain is redone for its coastline.
+        this.onLoad(loadedCity(circuit.id), loadCity(circuit.id), (data, late) => {
           this.addCity(data);
-          this.rebuild(this.quality);
+          if (late) this.rebuild(this.quality);
         });
+        this.onLoad(loadedTrackside(circuit.id), loadTrackside(circuit.id), (data) => this.addTrackside(data));
       }
     }
+  }
+
+  /**
+   * Uses a circuit's on-demand data now when it is already downloaded, else
+   * as soon as it arrives (unless this world is gone by then); `late` tells
+   * which. Until then the world works without it.
+   */
+  private onLoad<T>(ready: T | null, pending: Promise<T> | null, use: (data: T, late: boolean) => void): void {
+    if (ready) use(ready, false);
+    else void pending?.then((data) => {
+      if (!this.disposed) use(data, true);
+    });
+  }
+
+  /** The circuit's trackside data: the physics reads it from now on, and the ground shows its surfaces. */
+  private addTrackside(data: TracksideData): void {
+    this.trackside = data;
+    this.buildTracksideGround();
+  }
+
+  /** (Re)builds the painted surfaces: they lie on the terrain, whose facets depend on the quality. */
+  private buildTracksideGround(): void {
+    if (!this.trackside) return;
+    if (this.tracksideGround) {
+      this.group.remove(this.tracksideGround.mesh);
+      this.tracksideGround.dispose();
+    }
+    this.terrain.gridStep = TILE / this.quality.tileRes;
+    this.tracksideGround = buildTracksideGround(this.road, this.terrain, this.trackside, this.tracksideMat, this.quality.shadows);
+    this.group.add(this.tracksideGround.mesh);
   }
 
   /**
@@ -238,6 +278,7 @@ export class World {
   rebuild(quality: WorldQuality): void {
     this.quality = quality;
     for (const key of this.tiles.keys()) this.dirty.add(key);
+    this.buildTracksideGround();
   }
 
   get stats(): { chunks: number; tiles: number } {
@@ -249,6 +290,7 @@ export class World {
     for (const t of this.tiles.values()) t.dispose();
     this.decor?.dispose();
     this.city?.dispose();
+    this.tracksideGround?.dispose();
     this.highway?.dispose();
     this.disposed = true;
     this.chunks.clear();
@@ -257,6 +299,6 @@ export class World {
     this.props.pine.dispose();
     this.props.leafy.dispose();
     this.props.rock.dispose();
-    for (const m of [this.roadMats.surface, this.roadMats.lamp, this.roadMats.fence, this.sceneryMats.ground, this.sceneryMats.props]) m.dispose();
+    for (const m of [this.roadMats.surface, this.roadMats.lamp, this.roadMats.fence, this.sceneryMats.ground, this.sceneryMats.props, this.tracksideMat]) m.dispose();
   }
 }
