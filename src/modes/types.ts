@@ -1,4 +1,3 @@
-import type { EngineSound } from '../core/engineFx';
 import type { TyreParams } from '../vehicle/tyre';
 
 export type ModeId = 'f1' | 'drift' | 'highway';
@@ -43,6 +42,25 @@ export interface RoadParams {
   };
   /** Corners tighter than this radius (m) get red and white kerbs on circuits (default 260). */
   kerbRadius?: number;
+}
+
+/** Sound character of an engine (plain data: the audio code reads it, the mode config does not depend on it). */
+export interface EngineSound {
+  /** Synth: cylinder count (sets the firing frequency) and brightness (0..1). */
+  cylinders: number;
+  brightness: number;
+  /** Level of the dry crack of an upshift (0 = none). */
+  shiftCrack: number;
+  /** Centre of that crack (Hz): high rings narrow and metallic, low sounds soft. */
+  crackTone: number;
+  /** How far the engine sound dips while an upshift cuts the drive (0..1). */
+  shiftDip: number;
+  /** Strength of the throttle blip heard on a downshift (0..1). */
+  blip: number;
+  /** Level of the pops and crackles after a lift-off at high revs (0 = none, 1 = a tuned drift car). */
+  pops: number;
+  /** Rate (Hz) at which the rev limiter chops the sound. */
+  limiterHz: number;
 }
 
 export interface EngineParams {
