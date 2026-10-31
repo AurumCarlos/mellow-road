@@ -1,0 +1,7 @@
+{
+  "_comment": "Template, ignored by the build (files starting with _ are). Copy to <circuit id>.json, keep only what you need, and run npx vite-node scripts/build-trackside.ts <circuit id>. Format: see the header of scripts/build-trackside.ts.",
+  "zones": [{ "s0": 1200, "s1": 1260, "side": -1, "u0": 9, "u1": 30, "surface": "gravel" }],
+  "barriers": [{ "s0": 1200, "s1": 1300, "side": -1, "u": 31, "kind": "tyres" }],
+  "stands": [{ "pts": [100, 20, 140, 20, 140, 32, 100, 32], "height": 12 }],
+  "remove": [{ "what": "barriers", "s0": 5800, "s1": 40, "side": 1 }]
+}

@@ -191,6 +191,16 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 - **Night on circuits**: every circuit has street lights, switched on at dusk, and warm overall lighting that rises with the night, like the floodlights of night races (Singapore has about 1,500). The F1 car has no headlights, like the real ones, which never had any: only its red rear light. Road cars keep theirs.
 - **Race time**: with the slow cycle, a circuit starts at its Grand Prix start time (3 pm in Europe, 5:12 pm in Abu Dhabi, 8:30 pm for night races). A fixed hour chosen in the settings is respected.
 
+### Trackside data
+
+What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in track coordinates: `s` along the lap, `u` from the centreline on each side. Types and lookups (`surfaceAt`, `barriersNear`, `loadTrackside`) are in `src/world/tracksideData.ts`, with no three.js or DOM so a game server can share them. Not used in game yet. The full details are in the header of `scripts/build-trackside.ts`.
+
+- **Sources**, by priority: manual corrections > OpenStreetMap (© OpenStreetMap contributors, ODbL) > default rules. The rules depend on the circuit's style (classic, modern or street): gravel or painted run-off outside the fast corners, a tarmac run-off at the end of the heavy braking zones, grass (sand in the desert) elsewhere. No data comes from Google, Bing or Esri imagery.
+- **Regenerate**: `node scripts/fetch-trackside-osm.cjs` downloads what is missing into `scripts/trackside/osm/` (versioned, so the build runs offline; delete a file to fetch it again), then `npx vite-node scripts/build-trackside.ts [ids…]` projects everything onto the game's own centreline and writes `src/world/tracksides/<id>.ts`. Regenerate whenever a circuit's centreline changes (a test checks the lap length).
+- **Manual corrections**: `scripts/trackside/manual/<id>.json`, never overwritten (template: `_example.json`). Zones (`surface: "none"` clears one), barriers, stands, removals of OSM or rule items over an `s` range, the pit lane, the style.
+- **Size**: one chunk per circuit, downloaded when it is chosen: 0.7 to 32.7 KB gzipped (Silverstone is the largest).
+- **Coverage**: OSM is rich at Monza, Spa and Silverstone (38 to 52 % of the first 10 m past the kerbs) but has little next to the kerbs on most modern circuits (Bahrain, Abu Dhabi, Austin, Shanghai, Lusail…: their run-offs are not mapped), on the street circuits, and at Albert Park, Magny-Cours, Mugello, Estoril, Jacarepaguá, Buenos Aires and Watkins Glen. The rules fill the gaps.
+
 ## Architecture
 
 ```
