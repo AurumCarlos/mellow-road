@@ -67,7 +67,8 @@ export const drift: ModeConfig = {
       idleRpm: 900,
       redlineRpm: 7600,
       engineBrake: 70,
-      sound: { cylinders: 6, brightness: 0.75 },
+      // Tuned car: loud pops and bangs on every lift-off.
+      sound: { cylinders: 6, brightness: 0.75, shiftCrack: 0.5, crackTone: 2200, shiftDip: 0.6, blip: 1, pops: 1, limiterHz: 18 },
     },
     gears: [3.3, 2.1, 1.5, 1.18, 0.97, 0.8],
     reverseRatio: 3.2,

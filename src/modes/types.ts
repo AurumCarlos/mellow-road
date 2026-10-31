@@ -1,3 +1,4 @@
+import type { EngineSound } from '../core/audio';
 import type { TyreParams } from '../vehicle/tyre';
 
 export type ModeId = 'f1' | 'drift' | 'highway';
@@ -51,8 +52,8 @@ export interface EngineParams {
   redlineRpm: number;
   /** Engine braking torque (N·m) at redline with closed throttle. */
   engineBrake: number;
-  /** Synth character. */
-  sound: { cylinders: number; brightness: number };
+  /** Sound character: synth, gearshifts, overrun pops, rev limiter. */
+  sound: EngineSound;
 }
 
 export interface CarParams {
