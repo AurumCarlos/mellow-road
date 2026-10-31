@@ -4,7 +4,7 @@ import { Input } from './core/input';
 import { Loop } from './core/loop';
 import { clamp, G, KMH, wrapAngle } from './core/math';
 import { tyreWearScale, type RaceRules } from './core/raceRules';
-import { loadBestLap, loadRaceRules, loadSettings, QUALITY_PRESETS, saveBestLap, saveRaceRules, saveSettings, type Settings } from './core/settings';
+import { loadBestLap, loadGhost, loadRaceRules, loadSectorBests, loadSettings, QUALITY_PRESETS, saveBestLap, saveGhost, saveRaceRules, saveSectorBests, saveSettings, type Settings } from './core/settings';
 import { MODES, startCompound } from './modes';
 import type { ModeConfig, ModeId } from './modes/types';
 import { Traffic } from './traffic/traffic';
@@ -18,14 +18,18 @@ import { TyreWidget } from './ui/tyreWidget';
 import { createCarMaterials, type CarMaterials } from './vehicle/carModel';
 import type { Assists, Controls } from './vehicle/carPhysics';
 import { ChaseCamera } from './vehicle/chaseCamera';
+import { GhostCar } from './vehicle/ghostCar';
 import { SkidMarks, Smoke } from './vehicle/effects';
 import { Player } from './vehicle/player';
 import { TyreSet, TYRE_COMPOUNDS } from './vehicle/tyreWear';
 import { raceHour } from './world/circuit';
 import { CIRCUITS, type CircuitData } from './world/circuitData';
-import { formatLap, LapTimer } from './world/lapTimer';
+import { parseGhost, serializeGhost, type GhostPose } from './world/ghost';
+import { formatLap } from './world/lapTimer';
+import { LapTiming } from './world/lapTiming';
 import { computeRacingLine, RacingLineView, type RacingLine } from './world/racingLine';
 import { Rain } from './world/rain';
+import { sectorBounds } from './world/sectors';
 import { Sky } from './world/sky';
 import { World } from './world/world';
 
@@ -40,7 +44,12 @@ interface Session {
   smoke: Smoke;
   driftScore: number;
   circuit: CircuitData | null;
-  lap: LapTimer | null;
+  /** Lap and sector times, delta and recording of the lap (circuits only). */
+  timing: LapTiming | null;
+  /** Translucent car replaying the reference lap (circuits only). */
+  ghost: GhostCar | null;
+  /** Pose of the car handed to the lap recording every step. */
+  pose: GhostPose;
   /** Ideal line for this circuit and car (null on the endless road). */
   line: RacingLine | null;
   /** Arc length at the previous step (lap timing). */
@@ -181,9 +190,19 @@ export class Game {
     }
     this.scene.add(world.group, player.visual.root, skids.mesh, smoke.points);
     player.visual.root.add(this.headlight, this.headlight.target);
-    const lap = circuit ? new LapTimer(world.road.lapLength, loadBestLap(circuit.id, mode.id)) : null;
+    const L = world.road.lapLength;
+    const timing = circuit
+      ? new LapTiming(L, sectorBounds(circuit.id, L), {
+          best: loadBestLap(circuit.id, mode.id),
+          sectors: loadSectorBests(circuit.id, mode.id),
+          ghost: parseGhost(loadGhost(circuit.id, mode.id)),
+        })
+      : null;
+    const ghost = circuit ? new GhostCar(player.visual.kind, mode.car.color) : null;
+    if (ghost) this.scene.add(ghost.visual.root);
     const line = circuit ? computeRacingLine(world.road, mode.car) : null;
-    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, lap, prevS: world.spawnS, line, lastLine: Math.floor(world.spawnS / world.road.lapLength) };
+    const pose: GhostPose = { x: 0, y: 0, z: 0, heading: 0, steer: 0, roll: 0, pitch: 0, groundRoll: 0, groundPitch: 0 };
+    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, timing, ghost, pose, prevS: world.spawnS, line, lastLine: Math.floor(world.spawnS / L) };
     this.cam.snap();
     player.render(1);
   }
@@ -196,6 +215,10 @@ export class Game {
     if (s.traffic) {
       this.scene.remove(s.traffic.group);
       s.traffic.dispose();
+    }
+    if (s.ghost) {
+      this.scene.remove(s.ghost.visual.root);
+      s.ghost.dispose();
     }
     s.world.dispose();
     s.player.dispose();
@@ -352,7 +375,7 @@ export class Game {
     const wet = this.settings.weather === 'rain' ? 0.85 : 1;
     const wall = s.player.step(dt, c, assists, s.world, wet);
     s.player.setBrakeLight(c.brake > 0.1 && ph.vx > 0.5);
-    if (s.lap && this.state === 'drive') this.lapStep(s, dt);
+    if (s.timing && this.state === 'drive') this.lapStep(s, dt);
 
     this.impactCooldown -= dt;
     let impact = wall;
@@ -384,16 +407,27 @@ export class Game {
   }
 
   private lapStep(s: Session, dt: number): void {
-    const lap = s.lap!;
+    const timing = s.timing!;
+    const lap = timing.timer;
     const pr = s.player.proj;
     if (s.player.recover) {
-      lap.invalidate();
+      timing.invalidate();
       return;
     }
     // Leaving the paved area (track, kerbs and run-off) voids the lap.
-    // Leaving the paved area (track, kerbs and run-off) voids the lap.
-    if (Math.abs(pr.u) > s.world.road.halfWidth) lap.invalidate();
-    const res = lap.update(dt, s.prevS, pr.s);
+    if (Math.abs(pr.u) > s.world.road.halfWidth) timing.invalidate();
+    const ph = s.player.phys;
+    const p = s.pose;
+    p.x = ph.x;
+    p.y = s.player.y;
+    p.z = ph.z;
+    p.heading = ph.heading;
+    p.steer = ph.steer;
+    p.roll = ph.roll;
+    p.pitch = ph.pitch;
+    p.groundRoll = Math.atan(s.world.road.bank(pr.s));
+    p.groundPitch = -Math.atan(ph.slope);
+    const ev = timing.step(dt, s.prevS, pr.s, p);
     s.prevS = pr.s;
     // Each crossing of the line (out lap included) closes a lap of the tyres' stint history.
     const line = Math.floor(pr.s / s.world.road.lapLength);
@@ -401,10 +435,13 @@ export class Game {
       s.lastLine = line;
       s.player.tyres.recordLap();
     }
-    if (res === 'best') {
-      saveBestLap(s.circuit!.id, s.mode.id, lap.best!);
+    const id = s.circuit!.id;
+    if (ev.sectorRecord) saveSectorBests(id, s.mode.id, timing.records.best);
+    if (ev.reference) saveGhost(id, s.mode.id, serializeGhost(timing.reference!));
+    if (ev.lap === 'best') {
+      saveBestLap(id, s.mode.id, lap.best!);
       this.hud.showHint(`New best lap: ${formatLap(lap.best!)}`, 4);
-    } else if (res === 'lap') this.hud.showHint(`Lap ${lap.laps}: ${formatLap(lap.last!)}${lap.lastValid ? '' : ' (invalid)'}`, 3);
+    } else if (ev.lap === 'lap') this.hud.showHint(`Lap ${lap.laps}: ${formatLap(lap.last!)}${lap.lastValid ? '' : ' (invalid)'}`, 3);
   }
 
   // ---------------------------------------------------------------- render
@@ -439,6 +476,13 @@ export class Game {
     s.world.update(ph.x, ph.z, pr.s, 1);
     s.player.render(this.state === 'paused' ? 1 : alpha);
     s.traffic?.render(this.state === 'paused' ? 1 : alpha);
+    if (s.ghost && s.timing) {
+      // In phase with the lap in progress, at the same render interpolation as the player's car.
+      const t = s.timing.timer.current;
+      const shown = this.state !== 'menu' && this.settings.showGhost;
+      const viewer = this.cam.view === 'cockpit' ? s.player.visual.root.position : null;
+      s.ghost.update(shown ? s.timing.reference : null, t === null ? null : t - (this.state === 'paused' ? 0 : (1 - alpha) * this.loop.dt), viewer);
+    }
     s.smoke.update(this.state === 'paused' ? 0 : dt);
 
     if (this.settings.timeMode === 'cycle' && this.state !== 'paused') this.hour = (this.hour + dt / 120) % 24; // 1 game hour = 2 real minutes
@@ -506,7 +550,9 @@ export class Game {
         distanceKm: this.settings.showStats ? s.player.distance / 1000 : null,
         lost: Math.abs(pr.u) > s.world.road.halfWidth + 25 || (ph.speed < 1 && Math.abs(ph.slipAngle) > 1.2),
         track: s.circuit?.name ?? null,
-        lap: s.lap,
+        lap: s.timing?.timer ?? null,
+        sectors: s.timing?.readout() ?? null,
+        delta: s.timing?.delta() ?? null,
       });
     }
     // Minimap: only while driving (or paused), hidden with the HUD (H) or in the settings.
@@ -535,7 +581,7 @@ export class Game {
       latG: s ? +(s.player.phys.ayF / G).toFixed(2) : 0,
       world: s?.world.stats,
       track: s?.circuit?.id ?? null,
-      lap: s?.lap ? { laps: s.lap.laps, current: s.lap.current, last: s.lap.last, best: s.lap.best, valid: s.lap.valid } : null,
+      lap: s?.timing ? this.lapDebug(s.timing, s.ghost) : null,
       traffic: s?.traffic?.count ?? 0,
       tyres: s ? { ...s.player.tyres.serialize(), laps: s.player.tyres.history.length } : null,
       // Gearshift / overrun / limiter events since the start of the drive, and pops played.
@@ -544,6 +590,24 @@ export class Game {
       triangles: info.render.triangles,
       geometries: info.memory.geometries,
       textures: info.memory.textures,
+    };
+  }
+
+  private lapDebug(timing: LapTiming, ghost: GhostCar | null): Record<string, unknown> {
+    const lap = timing.timer;
+    const ref = timing.reference;
+    return {
+      laps: lap.laps,
+      current: lap.current,
+      last: lap.last,
+      best: lap.best,
+      valid: lap.valid,
+      sectors: timing.readout(),
+      lastSectors: lap.lastSectors,
+      sectorBests: timing.records.best,
+      delta: timing.delta(),
+      reference: ref ? { time: ref.time, bytes: serializeGhost(ref).length } : null,
+      ghostVisible: ghost?.visible ?? false,
     };
   }
 
