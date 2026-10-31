@@ -49,8 +49,8 @@ export const highway: ModeConfig = {
     track: 1.55,
     cgHeight: 0.5,
     wheelRadius: 0.32,
-    front: { B: 10, C: 1.7, E: 0.1, mu: 1.0, loadSens: 0.12, nominalLoad: 4100, kappaPeak: 0.1, relax: 0.45, slideFloor: 0.7 },
-    rear: { B: 11, C: 1.95, E: 0, mu: 0.95, loadSens: 0.12, nominalLoad: 2750, kappaPeak: 0.1, relax: 0.45, slideFloor: 0.62 },
+    front: { B: 10, C: 1.7, E: 0.1, mu: 1.0, loadSens: 0.12, nominalLoad: 4100, kappaPeak: 0.1, relax: 0.45, slideFloor: 0.7, width: 0.215 },
+    rear: { B: 11, C: 1.95, E: 0, mu: 0.95, loadSens: 0.12, nominalLoad: 2750, kappaPeak: 0.1, relax: 0.45, slideFloor: 0.62, width: 0.215 },
     rollDistFront: 0.6,
     dragArea: 0.65,
     liftArea: 0,
@@ -112,4 +112,6 @@ export const highway: ModeConfig = {
   startSpeedKmh: 110,
   startLane: -1.8,
   assistScale: 0.6,
+  // Road tyres: no temperature window to find, no wear.
+  compounds: ['road'],
 };

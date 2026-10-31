@@ -62,6 +62,10 @@ canvas {
   scrollbar-color: var(--line) transparent;
   transition: transform 0.8s ease;
 }
+/* Sections keep their height and the panel scrolls, rather than squeezing them on short windows. */
+.menu-panel > * {
+  flex-shrink: 0;
+}
 .menu.fade .menu-panel {
   transform: translateX(-24px);
 }
@@ -624,4 +628,75 @@ button.ghost:hover {
     width: 110px;
     height: 110px;
   }
+}
+
+/* ---------- Tyres ---------- */
+.tyre-widget {
+  position: fixed;
+  right: 22px;
+  bottom: 20px;
+  width: 132px;
+  padding: 4px;
+  border-radius: 16px;
+  background: radial-gradient(ellipse at 50% 50%, rgba(10, 12, 18, 0.42), rgba(10, 12, 18, 0) 72%);
+  pointer-events: none;
+  transition: opacity 0.6s ease;
+}
+.tyre-widget svg {
+  display: block;
+  width: 100%;
+}
+.tyre-widget .body {
+  fill: rgba(246, 241, 231, 0.14);
+  stroke: rgba(246, 241, 231, 0.35);
+  stroke-width: 1;
+}
+.tyre-widget .tyre {
+  stroke: rgba(10, 12, 18, 0.5);
+  stroke-width: 1;
+  transition: fill 0.4s ease;
+}
+.tyre-widget .wear {
+  font-size: 11px;
+  fill: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+.tyre-widget .badge {
+  fill: rgba(10, 12, 18, 0.55);
+  stroke-width: 3;
+}
+.tyre-widget .letter {
+  font-size: 12px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+@media (max-width: 700px) {
+  .tyre-widget {
+    width: 96px;
+    right: 12px;
+    bottom: 150px;
+  }
+}
+
+/* ---------- Tyre choice (menu) ---------- */
+.menu .compounds {
+  grid-template-columns: repeat(3, 1fr);
+}
+.menu .compounds button::before {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border-radius: 50%;
+  border: 2px solid var(--dot);
+}
+.menu .rules-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 14px;
+  color: var(--ink-dim);
 }

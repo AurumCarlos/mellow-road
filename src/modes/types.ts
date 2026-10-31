@@ -1,4 +1,5 @@
 import type { TyreParams } from '../vehicle/tyre';
+import type { CompoundId } from '../vehicle/tyreWear';
 
 export type ModeId = 'f1' | 'drift' | 'highway';
 
@@ -173,4 +174,6 @@ export interface ModeConfig {
   startLane: number;
   /** Multiplies the player's "Driving aid" for this mode (drift needs more, the realistic highway less). */
   assistScale: number;
+  /** Tyre compounds this car can run, the default first. */
+  compounds: readonly CompoundId[];
 }

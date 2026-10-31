@@ -47,8 +47,8 @@ export const f1: ModeConfig = {
     cgHeight: 0.3,
     // 18-inch rims with 720 mm tyres, as on the 2022+ cars.
     wheelRadius: 0.36,
-    front: { B: 12, C: 1.55, E: 0.3, mu: 1.75, loadSens: 0.1, nominalLoad: 1800, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72 },
-    rear: { B: 12, C: 1.55, E: 0.3, mu: 1.8, loadSens: 0.1, nominalLoad: 2100, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72 },
+    front: { B: 12, C: 1.55, E: 0.3, mu: 1.75, loadSens: 0.1, nominalLoad: 1800, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72, width: 0.305 },
+    rear: { B: 12, C: 1.55, E: 0.3, mu: 1.8, loadSens: 0.1, nominalLoad: 2100, kappaPeak: 0.08, relax: 0.3, slideFloor: 0.72, width: 0.405 },
     rollDistFront: 0.55,
     dragArea: 1.25,
     liftArea: 4.2,
@@ -101,4 +101,6 @@ export const f1: ModeConfig = {
   startSpeedKmh: 80,
   startLane: 0,
   assistScale: 1,
+  // Medium first: the compound most races start on.
+  compounds: ['medium', 'soft', 'hard'],
 };

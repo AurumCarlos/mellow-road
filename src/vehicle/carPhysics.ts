@@ -2,6 +2,7 @@ import { approach, clamp, damp, G, lerp, smoothstep } from '../core/math';
 import type { CarParams } from '../modes/types';
 import { Gearbox, torqueAt } from './gearbox';
 import { combinedSlip, effectiveMu, peakSlipAngle, type TyreForce } from './tyre';
+import type { TyreSet, TyreWorkload } from './tyreWear';
 
 export interface Controls {
   /** -1 (left) .. 1 (right) */
@@ -95,6 +96,12 @@ export class CarPhysics {
   /** Per-wheel surface grip multiplier and extra rolling resistance. */
   readonly grip = [1, 1, 1, 1];
   readonly drag = [0, 0, 0, 0];
+  /**
+   * The car's tyres (temperature, wear, compound), owned by the car and
+   * handed to the physics: their grip scales each wheel's friction, and each
+   * step heats and wears them. Null: tyres that never change (grip 1).
+   */
+  tyres: TyreSet | null = null;
   readonly wheels: WheelInfo[];
   readonly gearbox: Gearbox;
   throttleOut = 0;
@@ -120,6 +127,7 @@ export class CarPhysics {
   private alpha = [0, 0, 0, 0];
   private load = [0, 0, 0, 0];
   private tf: TyreForce = { fx: 0, fy: 0, rho: 0 };
+  private work: TyreWorkload = { fx: 0, fy: 0, slipX: 0, slipY: 0, load: 0, speed: 0, width: 0 };
 
   constructor(readonly p: CarParams) {
     const a = p.cgToFront;
@@ -317,7 +325,7 @@ export class CarPhysics {
       const kRel = 1 - Math.exp((-dt * (Math.abs(vl) + 10)) / tyre.relax);
       this.alpha[k] += (target - this.alpha[k]) * kRel;
       const load = Math.max(1, this.load[k]);
-      this.fmax[k] = effectiveMu(tyre, load) * this.grip[k] * load;
+      this.fmax[k] = effectiveMu(tyre, load) * this.grip[k] * (this.tyres ? this.tyres.grip[k] : 1) * load;
     }
 
     // --- Engine --------------------------------------------------------------
@@ -393,6 +401,19 @@ export class CarPhysics {
       w.wx = this.x + sh * this.wx[k] + ch * this.wy[k];
       w.wz = this.z + ch * this.wx[k] - sh * this.wy[k];
       w.spin += w.omega * dt;
+
+      if (this.tyres) {
+        // Heat and wear: the tyre gets its forces and the contact patch's slip velocities.
+        const work = this.work;
+        work.fx = f.fx;
+        work.fy = fy;
+        work.slipX = w.omega * R - vl;
+        work.slipY = this.vt[k];
+        work.load = this.load[k];
+        work.speed = vl;
+        work.width = tyre.width;
+        this.tyres.step(k, work, dt);
+      }
     }
     // Traction control trims engine torque when the driven wheels spin past the peak.
     const drivenTyre = this.axleShare[1] > 0 ? p.rear : p.front;

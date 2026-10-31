@@ -1,9 +1,17 @@
+import { TYRE_WEAR_LEVELS, type RaceRules, type TyreWearLevel } from '../core/raceRules';
 import { loadBestLap } from '../core/settings';
 import { MODE_ORDER, MODES } from '../modes';
 import type { ModeId } from '../modes/types';
 import { CIRCUITS, type CircuitData } from '../world/circuitData';
 import { CITIES, loadCity } from '../world/cityScenery';
 import { formatLap } from '../world/lapTimer';
+import { TYRE_COMPOUNDS, type CompoundId } from '../vehicle/tyreWear';
+
+/** What the player picks for the race beside the place and the car: the starting tyres, and (as host) the rules. */
+export interface RaceChoice {
+  compound: CompoundId;
+  rules: RaceRules;
+}
 
 const SEED_WORDS = ['mist', 'dawn', 'cedar', 'lake', 'hill', 'sand', 'rain', 'willow', 'vale', 'amber', 'moon', 'moss'];
 
@@ -23,17 +31,23 @@ export class Menu {
   private trackMap: SVGSVGElement;
   private keys: HTMLDivElement;
   private cards = new Map<ModeId, HTMLButtonElement>();
+  private tyreBox: HTMLElement;
+  private compoundBtns = new Map<CompoundId, HTMLButtonElement>();
+  private wearSelect: HTMLSelectElement;
   private onCircuit: boolean;
   private mode: ModeId;
+  private race: RaceChoice;
 
   constructor(
     parent: HTMLElement,
     seed: string,
     track: string,
     mode: ModeId,
-    private onStart: (mode: ModeId, seed: string, track: string) => void,
+    race: RaceChoice,
+    private onStart: (mode: ModeId, seed: string, track: string, race: RaceChoice) => void,
   ) {
     this.mode = mode;
+    this.race = { compound: race.compound, rules: { ...race.rules } };
     this.el = document.createElement('div');
     this.el.className = 'menu';
     this.el.innerHTML = `
@@ -70,6 +84,12 @@ export class Menu {
           <div class="cars" role="radiogroup" aria-label="Car"></div>
         </section>
 
+        <section class="tyres">
+          <h2><span>3</span>Tyres</h2>
+          <div class="seg compounds" role="group" aria-label="Starting tyres"></div>
+          <label class="rules-row">Tyre wear (race rule)<select class="wear-level" aria-label="Tyre wear"></select></label>
+        </section>
+
         <button class="go" type="button">Drive <kbd>Enter</kbd></button>
 
         <footer>
@@ -103,6 +123,8 @@ export class Menu {
     this.trackInfo = $('.track-info');
     this.trackMap = $('.track-map');
     this.keys = $('.keys');
+    this.tyreBox = $('section.tyres');
+    this.wearSelect = $('.wear-level');
 
     $<HTMLButtonElement>('.dice').addEventListener('click', () => {
       this.seedInput.value = `${SEED_WORDS[Math.floor(Math.random() * SEED_WORDS.length)]}-${Math.floor(Math.random() * 1000)}`;
@@ -157,6 +179,29 @@ export class Menu {
       cars.appendChild(card);
       this.cards.set(id, card);
     }
+
+    // Softest first, as on a tyre allocation board.
+    const compounds = $<HTMLDivElement>('.compounds');
+    for (const c of Object.values(TYRE_COMPOUNDS)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = c.name;
+      b.style.setProperty('--dot', c.color);
+      b.addEventListener('click', () => {
+        this.race.compound = c.id;
+        this.refresh();
+      });
+      compounds.appendChild(b);
+      this.compoundBtns.set(c.id, b);
+    }
+    for (const l of TYRE_WEAR_LEVELS) {
+      const o = document.createElement('option');
+      o.value = l.id;
+      o.textContent = l.label;
+      this.wearSelect.appendChild(o);
+    }
+    this.wearSelect.value = this.race.rules.tyreWear;
+    this.wearSelect.addEventListener('change', () => (this.race.rules.tyreWear = this.wearSelect.value as TyreWearLevel));
     this.refresh();
     parent.appendChild(this.el);
   }
@@ -166,7 +211,7 @@ export class Menu {
   }
 
   private start(): void {
-    this.onStart(this.mode, this.seedInput.value.trim() || 'mellow', this.track);
+    this.onStart(this.mode, this.seedInput.value.trim() || 'mellow', this.track, { compound: this.race.compound, rules: { ...this.race.rules } });
   }
 
   private setPlace(circuit: boolean): void {
@@ -202,6 +247,13 @@ export class Menu {
         `<div class="car-head"><span class="name">${m.label}</span>` +
         (best !== null ? `<span class="record">${formatLap(best)}</span>` : '') +
         `</div><div class="tag">${c ? m.carTagline : m.tagline}</div>`;
+    }
+    // Tyre choice only for a car with several compounds (the others run road tyres that do not wear).
+    const offered = MODES[this.mode].compounds;
+    this.tyreBox.classList.toggle('hidden', offered.length < 2);
+    for (const [id, b] of this.compoundBtns) {
+      b.classList.toggle('hidden', !offered.includes(id));
+      b.setAttribute('aria-pressed', String(id === this.race.compound));
     }
   }
 

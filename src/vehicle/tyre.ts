@@ -30,6 +30,8 @@ export interface TyreParams {
   relax: number;
   /** Fraction of peak force kept when fully sliding (locked or spinning). */
   slideFloor: number;
+  /** Tread width (m): a wider tyre stores and sheds more heat (see tyreWear.ts). */
+  width: number;
 }
 
 const clampAngle = (a: number): number => Math.max(-1.5, Math.min(1.5, a));
