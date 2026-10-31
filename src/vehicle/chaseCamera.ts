@@ -19,7 +19,8 @@ export interface CamTarget {
 const EYE: Record<string, [number, number, number]> = {
   sedan: [0.34, 1.45, 0.5],
   drift: [0.34, 1.38, 0.77],
-  f1: [0, 0.86, 0.25],
+  // Just above the halo's tube (0.84 m): lower, the bar hides the horizon and everything along the track.
+  f1: [0, 0.95, 0.25],
 };
 
 /**
