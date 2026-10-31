@@ -164,7 +164,7 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 
 ```
 src/
-  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio and engine sound events, RNG/noise, maths, settings
+  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings
   world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system

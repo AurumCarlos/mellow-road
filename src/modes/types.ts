@@ -1,4 +1,4 @@
-import type { EngineSound } from '../core/audio';
+import type { EngineSound } from '../core/engineFx';
 import type { TyreParams } from '../vehicle/tyre';
 
 export type ModeId = 'f1' | 'drift' | 'highway';

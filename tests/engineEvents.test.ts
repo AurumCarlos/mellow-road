@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EngineEventDetector, type EngineEvent, type EngineSample } from '../src/core/engineEvents';
+import { EngineFx, type EngineFxFrame } from '../src/core/engineFx';
+import { f1 } from '../src/modes/f1';
 
 const REDLINE = 12800;
 
@@ -81,6 +83,22 @@ describe('engine sound events', () => {
     expect(full.atLimiter).toBe(true);
     feed(full, [{ rpm: REDLINE * 0.98, throttle: 0.5 }]);
     expect(full.atLimiter).toBe(false);
+  });
+
+  it('each car has its own sound state (several cars heard at once)', () => {
+    const sound = f1.car.engine.sound;
+    const frame = (gear: number, rpm: number, throttle: number): EngineFxFrame => ({ gear, rpm, throttle, shifting: false, redlineRpm: REDLINE, sound });
+    const a = new EngineFx();
+    const b = new EngineFx();
+    // Without an audio context they only detect: car A shifts up and hits the limiter, car B cruises.
+    a.update(1 / 60, frame(3, 12000, 1), false);
+    b.update(1 / 60, frame(5, 9000, 0.5), false);
+    a.update(1 / 60, frame(4, 12900, 1), false);
+    const shape = a.update(1 / 60, frame(4, 12900, 1), false);
+    b.update(1 / 60, frame(5, 9100, 0.5), false);
+    expect(a.counts).toMatchObject({ upshift: 1, limiter: 1, pops: 0 });
+    expect(b.counts).toMatchObject({ upshift: 0, limiter: 0 });
+    expect(shape.chop).toBeGreaterThan(0);
   });
 
   it('reset forgets the previous gear but keeps the counters', () => {

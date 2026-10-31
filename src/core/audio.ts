@@ -1,42 +1,14 @@
-import { EngineEventDetector, type EngineEvent, type EngineEventCounts } from './engineEvents';
+import { EngineFx, type EngineFxFrame, type SoundEventCounts } from './engineFx';
 import { clamp } from './math';
 
-/** Sound character of an engine (set per mode). */
-export interface EngineSound {
-  /** Synth: cylinder count (sets the firing frequency) and brightness (0..1). */
-  cylinders: number;
-  brightness: number;
-  /** Level of the dry crack of an upshift (0 = none). */
-  shiftCrack: number;
-  /** Centre of that crack (Hz): high rings narrow and metallic, low sounds soft. */
-  crackTone: number;
-  /** How far the engine sound dips while an upshift cuts the drive (0..1). */
-  shiftDip: number;
-  /** Strength of the throttle blip heard on a downshift (0..1). */
-  blip: number;
-  /** Level of the pops and crackles after a lift-off at high revs (0 = none, 1 = a tuned drift car). */
-  pops: number;
-  /** Rate (Hz) at which the rev limiter chops the sound. */
-  limiterHz: number;
-}
-
-export interface AudioFrame {
-  rpm: number;
-  throttle: number;
+/** The driven car's state for a frame, plus what the rest of the mix needs. */
+export interface AudioFrame extends EngineFxFrame {
   speed: number;
   slide: number;
-  /** Current gear (-1 reverse) and whether a shift is cutting the drive. */
-  gear: number;
-  shifting: boolean;
-  redlineRpm: number;
-  sound: EngineSound;
   /** Recorded engine bank to play (a key of ENGINE_BANKS); the synth is used without one. */
   bank: string;
   active: boolean;
 }
-
-/** Engine events detected, plus the individual exhaust pops actually played. */
-export type SoundEventCounts = EngineEventCounts & { pops: number };
 
 interface EngineLoop {
   file: string;
@@ -103,13 +75,6 @@ function crossfadeLoop(ctx: BaseAudioContext, raw: AudioBuffer, skip: number, fa
   return out;
 }
 
-/** Depth of the rev-limiter chop: the engine level swings between 1 - 2·depth and 1. */
-const LIMITER_DEPTH = 0.42;
-/** Time constant (s) of the downshift blip's decay. */
-const BLIP_DECAY = 0.12;
-
-type ShotKind = 'crack' | 'pop';
-
 /** Soft pad chords (Hz), slowly cycling. */
 const CHORDS = [
   [130.81, 196.0, 246.94, 329.63],
@@ -125,11 +90,13 @@ const CHORDS = [
  * (filtered noise until it loads), wind = filtered noise, impacts = a short pitched-down sine with a noise burst. The context is
  * created on the first user gesture, as browsers require.
  *
- * Drivetrain events (see EngineEventDetector) add synthesised one-shots:
- * a band-passed noise crack on upshifts with a dip of the engine while the
- * drive is cut, a throttle blip on downshifts, salvos of exhaust pops after
- * a high-rev lift-off, and a square-wave chop of the engine bus on the rev
- * limiter. Their strength comes from the mode's EngineSound.
+ * Drivetrain events come from the car's EngineFx: a band-passed noise crack
+ * on upshifts with a dip of the engine while the drive is cut, a throttle
+ * blip on downshifts, salvos of exhaust pops after a high-rev lift-off, and
+ * a square-wave chop of the engine bus on the rev limiter. Their strength
+ * comes from the mode's EngineSound. The driven car's engine bus and
+ * one-shots meet in its own output node (`carOut`), the place where a
+ * spatialiser per car will go when other cars are heard.
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -157,17 +124,14 @@ export class AudioEngine {
   private squeal: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
   /** Bright noise for the cracks and pops (the shared noise is too dark). */
   private white!: AudioBuffer;
+  /** Output of the driven car (engine bus + its one-shots), into the master. */
+  private carOut!: GainNode;
   /** Engine bus (synth + recordings): the shift dip and the limiter chop act here. */
   private engBus!: GainNode;
   private chopLfo!: OscillatorNode;
   private chopDepth!: GainNode;
-  private detector = new EngineEventDetector(1);
-  private pops = 0;
-  /** Downshift blip envelope (0..1), and whether the shift in progress is an upshift. */
-  private blip = 0;
-  private upshifting = false;
-  /** One-shot sounds still scheduled or playing, with their kind and cleanup. */
-  private shots = new Map<AudioBufferSourceNode, { kind: ShotKind; done: () => void }>();
+  /** Gearbox and exhaust sounds of the driven car. */
+  private car = new EngineFx();
 
   get ready(): boolean {
     return this.ctx !== null;
@@ -211,8 +175,11 @@ export class AudioEngine {
     for (let i = 0; i < w.length; i++) w[i] = Math.random() * 2 - 1;
 
     // Engine
+    this.carOut = ctx.createGain();
+    this.carOut.connect(this.master);
+    this.car.connect(ctx, this.white, this.carOut);
     this.engBus = ctx.createGain();
-    this.engBus.connect(this.master);
+    this.engBus.connect(this.carOut);
     // Rev limiter: a square LFO added to the bus gain, silent until it gets a depth.
     this.chopLfo = ctx.createOscillator();
     this.chopLfo.type = 'square';
@@ -355,48 +322,30 @@ export class AudioEngine {
     this.music = on;
   }
 
-  /** Sound events since the last `resetEvents()` (a copy). */
+  /** Sound events of the driven car since the last `resetEvents()` (a copy). */
   get eventCounts(): SoundEventCounts {
-    return { ...this.detector.counts, pops: this.pops };
+    return this.car.counts;
   }
 
   resetEvents(): void {
-    this.detector.resetCounts();
-    this.pops = 0;
+    this.car.resetCounts();
   }
 
   update(dt: number, f: AudioFrame): void {
-    // Events are detected even before the context exists, so the counters stay meaningful.
-    let events: EngineEvent[] = [];
-    if (f.active) {
-      this.detector.setRedline(f.redlineRpm);
-      events = this.detector.step({ gear: f.gear, rpm: f.rpm, throttle: f.throttle, shifting: f.shifting });
-    } else this.detector.reset();
     const ctx = this.ctx;
+    // Events are detected even before the context exists, so the counters stay meaningful.
+    const audible = ctx !== null && f.active && this.volume > 0 && ctx.state === 'running';
+    const shape = f.active ? this.car.update(dt, f, audible) : this.car.idle(f.throttle);
     if (!ctx) return;
     const t = ctx.currentTime;
     const tc = 0.05;
     const on = f.active ? 1 : 0;
     const snd = f.sound;
-    const audible = f.active && this.volume > 0 && ctx.state === 'running';
-    if (!audible) this.cancelShots();
-    for (const e of events) {
-      if (e === 'upshift' || e === 'downshift') this.upshifting = e === 'upshift';
-      if (!audible) continue;
-      if (e === 'upshift') this.shiftCrack(t, snd);
-      else if (e === 'downshift') this.blip = snd.blip;
-      else if (e === 'overrun') this.popSalvo(t, snd);
-    }
-    // Back on the throttle: the overrun crackle stops.
-    if (f.throttle > 0.5) this.cancelShots('pop');
-    this.blip = f.active ? this.blip * Math.exp(-dt / BLIP_DECAY) : 0;
-    // Sound throttle: the blip briefly opens the engine up on a downshift.
-    const th = Math.max(f.throttle, this.blip);
-    const dip = f.shifting && this.upshifting ? snd.shiftDip : 0;
-    const chop = f.active && this.detector.atLimiter ? LIMITER_DEPTH : 0;
+    // Sound throttle: a downshift blip briefly opens the engine up.
+    const th = shape.throttle;
     this.chopLfo.frequency.setTargetAtTime(snd.limiterHz, t, 0.05);
-    this.chopDepth.gain.setTargetAtTime(chop, t, 0.01);
-    this.engBus.gain.setTargetAtTime((1 - dip) * (1 - chop), t, 0.012);
+    this.chopDepth.gain.setTargetAtTime(shape.chop, t, 0.01);
+    this.engBus.gain.setTargetAtTime(shape.level * (1 - shape.chop), t, 0.012);
 
     const fire = (f.rpm / 60) * (snd.cylinders / 2);
     const mult = [1, 0.5, 2, 1.01];
@@ -447,64 +396,6 @@ export class AudioEngine {
       this.chordT = 0;
       this.chord = (this.chord + 1) % CHORDS.length;
       for (let i = 0; i < 4; i++) this.voices[i].frequency.setTargetAtTime(CHORDS[this.chord][i], t, 1.8);
-    }
-  }
-
-  /**
-   * Plays a burst of bright noise through a band-pass at time `at`: a 2 ms
-   * attack, then an exponential decay over `len` seconds. Its nodes are
-   * disconnected once it ends or is cancelled.
-   */
-  private burst(kind: ShotKind, at: number, len: number, level: number, freq: number, q: number): void {
-    const ctx = this.ctx!;
-    const src = ctx.createBufferSource();
-    src.buffer = this.white;
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = freq;
-    bp.Q.value = q;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, at);
-    g.gain.exponentialRampToValueAtTime(Math.max(level, 0.0002), at + 0.002);
-    g.gain.exponentialRampToValueAtTime(0.0001, at + len);
-    src.connect(bp).connect(g).connect(this.master);
-    src.start(at, Math.random() * (this.white.duration - len - 0.05));
-    src.stop(at + len + 0.01);
-    const done = () => {
-      if (!this.shots.delete(src)) return;
-      src.disconnect();
-      bp.disconnect();
-      g.disconnect();
-    };
-    src.onended = done;
-    this.shots.set(src, { kind, done });
-  }
-
-  /** Upshift: a short dry crack, narrower and higher (metallic) as crackTone rises. */
-  private shiftCrack(t: number, snd: EngineSound): void {
-    if (snd.shiftCrack <= 0) return;
-    this.burst('crack', t, 0.02 + 30 / snd.crackTone, 0.5 * snd.shiftCrack, snd.crackTone, snd.crackTone / 600);
-  }
-
-  /** Overrun: a random salvo of small detonations over 0.3 to 1 s, thinning out. */
-  private popSalvo(t: number, snd: EngineSound): void {
-    if (snd.pops <= 0) return;
-    const span = 0.3 + 0.7 * snd.pops * (0.6 + 0.4 * Math.random());
-    const n = Math.round(snd.pops * (4 + Math.random() * 8));
-    for (let i = 0; i < n; i++) {
-      const r = Math.random();
-      const level = 0.55 * Math.sqrt(snd.pops) * (0.35 + 0.65 * Math.random()) * (1 - 0.5 * r);
-      this.burst('pop', t + 0.04 + span * r ** 1.5, 0.008 + Math.random() * 0.025, level, 300 + Math.random() * 1300, 0.9);
-      this.pops++;
-    }
-  }
-
-  /** Stops the scheduled one-shots (all of them, or one kind). */
-  private cancelShots(kind?: ShotKind): void {
-    for (const [src, shot] of [...this.shots]) {
-      if (kind && shot.kind !== kind) continue;
-      src.stop();
-      shot.done();
     }
   }
 
