@@ -161,6 +161,7 @@ export class SettingsPanel {
     this.check('showDriftScore', 'Drift score');
     this.check('showMinimap', 'Minimap');
     this.check('showTyres', 'Tyres (F1 on circuits)');
+    this.check('showGhost', 'Ghost (best lap)');
   }
 
   /** Reflects external changes (camera key, hour cycling, seed). */

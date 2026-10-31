@@ -52,8 +52,8 @@ export interface StintOptions {
   laps: number;
   /** Share of the line's speeds (default 0.95). */
   pace?: number;
-  /** Called every step with the arc length driven, e.g. to measure warm-up. */
-  onStep?: (s: number, tyres: TyreSet) => void;
+  /** Called every step with the arc length driven, e.g. to measure warm-up (dt: the step). */
+  onStep?: (s: number, tyres: TyreSet, car: CarPhysics, dt: number) => void;
 }
 
 /** Drives a stint on a set of tyres from a flying start on the line; one record per lap. */
@@ -115,7 +115,7 @@ export function stint(trackId: string, tyres: TyreSet, opts: StintOptions): LapR
       { abs: true, autoGear: true, help: 0.7 },
     );
     t += dt;
-    opts.onStep?.(proj.s, tyres);
+    opts.onStep?.(proj.s, tyres, car, dt);
     for (const s of tyres.tyres) peak = Math.max(peak, s.surface);
     if (Math.abs(proj.u) > r.params.width / 2 + 1.2) off += dt;
   }

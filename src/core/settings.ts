@@ -34,6 +34,8 @@ export interface Settings {
   showTyres: boolean;
   /** Compound the player starts on, when the car offers it. */
   compound: CompoundId;
+  /** Translucent car replaying the best lap on circuits. */
+  showGhost: boolean;
   /** Ideal line drawn on circuits: off, through corners and braking zones only, or all round. */
   racingLine: 'off' | 'corners' | 'full';
   lastMode: ModeId;
@@ -60,6 +62,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showMinimap: true,
   showTyres: true,
   compound: 'medium',
+  showGhost: true,
   racingLine: 'off',
   lastMode: 'highway',
   track: '',
@@ -138,5 +141,48 @@ export function saveBestLap(track: string, mode: ModeId, t: number): void {
     window.localStorage.setItem(LAPS_KEY, JSON.stringify(all));
   } catch {
     // Storage unavailable: the record just lasts for this session.
+  }
+}
+
+const SECTORS_KEY = 'route-douce-sectors-v1';
+
+/** Best time of each sector (s) for a circuit and car, or null. */
+export function loadSectorBests(track: string, mode: ModeId): (number | null)[] | null {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(SECTORS_KEY) ?? '{}') as Record<string, unknown>;
+    const t = all[`${track}:${mode}`];
+    return Array.isArray(t) ? t.map((v) => (typeof v === 'number' && v > 0 ? v : null)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSectorBests(track: string, mode: ModeId, times: readonly (number | null)[]): void {
+  try {
+    const all = JSON.parse(window.localStorage.getItem(SECTORS_KEY) ?? '{}') as Record<string, unknown>;
+    all[`${track}:${mode}`] = times;
+    window.localStorage.setItem(SECTORS_KEY, JSON.stringify(all));
+  } catch {
+    // Storage unavailable: the records just last for this session.
+  }
+}
+
+/** One entry per circuit and car: a ghost weighs a few tens of kB. */
+const ghostKey = (track: string, mode: ModeId) => `route-douce-ghost-v1:${track}:${mode}`;
+
+/** Stored ghost of the best lap (see world/ghost.ts for its format), or null. */
+export function loadGhost(track: string, mode: ModeId): string | null {
+  try {
+    return window.localStorage.getItem(ghostKey(track, mode));
+  } catch {
+    return null;
+  }
+}
+
+export function saveGhost(track: string, mode: ModeId, data: string): void {
+  try {
+    window.localStorage.setItem(ghostKey(track, mode), data);
+  } catch {
+    // Storage unavailable or full: the ghost just lasts for this session.
   }
 }

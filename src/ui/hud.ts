@@ -1,4 +1,5 @@
-import { formatLap, type LapTimer } from '../world/lapTimer';
+import { formatDelta, formatLap, formatSector, type LapTimer } from '../world/lapTimer';
+import type { SectorCell } from '../world/lapTiming';
 
 export interface HudData {
   speedKmh: number;
@@ -13,6 +14,10 @@ export interface HudData {
   /** Circuit name, or null on the endless road. */
   track: string | null;
   lap: LapTimer | null;
+  /** Sector cells of the lap (null off circuits). */
+  sectors: SectorCell[] | null;
+  /** Live gap to the reference lap (s), null without one. */
+  delta: number | null;
 }
 
 /** Minimal HUD: speed and mode, everything else small and optional. */
@@ -21,6 +26,7 @@ export class Hud {
   private speed: HTMLSpanElement;
   private meta: HTMLDivElement;
   private extra: HTMLDivElement;
+  private timing: HTMLDivElement;
   private hint: HTMLDivElement;
   private hintTimer = 0;
   private lastNear = 0;
@@ -29,10 +35,11 @@ export class Hud {
   constructor(parent: HTMLElement) {
     this.el = document.createElement('div');
     this.el.className = 'hud';
-    this.el.innerHTML = `<div><span class="speed">0</span><span class="unit">km/h</span></div><div class="meta"></div><div class="extra"></div>`;
+    this.el.innerHTML = `<div><span class="speed">0</span><span class="unit">km/h</span></div><div class="meta"></div><div class="timing"></div><div class="extra"></div>`;
     this.speed = this.el.querySelector('.speed') as HTMLSpanElement;
     this.meta = this.el.querySelector('.meta') as HTMLDivElement;
     this.extra = this.el.querySelector('.extra') as HTMLDivElement;
+    this.timing = this.el.querySelector('.timing') as HTMLDivElement;
     this.hint = document.createElement('div');
     this.hint.className = 'hint';
     this.hint.style.opacity = '0';
@@ -60,6 +67,8 @@ export class Hud {
     this.speed.textContent = String(Math.round(d.speedKmh));
     const gear = d.gear < 0 ? 'R' : String(d.gear);
     this.meta.textContent = `${d.mode.toUpperCase()}${d.track ? ' · ' + d.track.toUpperCase() : ''} · ${d.manual ? 'M' : 'A'}${gear}`;
+    const timing = d.sectors ? timingHtml(d.sectors, d.delta) : '';
+    if (timing !== this.timing.innerHTML) this.timing.innerHTML = timing;
     const lines: string[] = [];
     const lap = d.lap;
     if (lap) {
@@ -87,4 +96,14 @@ export class Hud {
       this.hint.style.opacity = '1';
     } else this.hint.style.opacity = '0';
   }
+}
+
+/** Sector cells coloured as on an F1 timing screen, then the live delta. */
+function timingHtml(sectors: SectorCell[], delta: number | null): string {
+  const cells = sectors.map((c, i) => `<span class="sector${c.color ? ' ' + c.color : ''}">${c.time === null ? `S${i + 1}` : formatSector(c.time)}</span>`);
+  if (delta !== null) {
+    const ms = Math.round(delta * 1000);
+    cells.push(`<span class="delta${ms < 0 ? ' ahead' : ms > 0 ? ' behind' : ''}">${formatDelta(delta)}</span>`);
+  }
+  return cells.join('');
 }

@@ -48,7 +48,7 @@ In the top right, a small map aligned with the direction of travel shows the roa
 
 ## Settings (Esc)
 
-Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator.
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator, ghost of the best lap.
 
 Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
 
@@ -161,7 +161,7 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 - **Crossings**: where the layout crosses itself (Suzuka's figure eight), the second branch rises onto an 8 m bridge with 220 m ramps. The terrain stays at the level of the lower branch, and pillars hold up the bridge.
 - **Dressing**: kerbs only in corners, a chequered start line, a gantry, a grandstand and pits along the main straight. Street circuits (Monaco, Singapore, Baku, Jeddah, Las Vegas) are narrower and lined with barriers. Night races are lit, and the scenery is desert in Bahrain, Qatar, Abu Dhabi, Jeddah and Las Vegas.
   - **Brake marker boards** (`src/world/brakeBoards.ts`): white panels with 3, 2 and 1 slanted black bars stand 150, 100 and 50 m before the turn-in point of every heavy braking zone (where the F1's target speed drops by more than 60 km/h: at Monza T1, Roggia, both Lesmos, Ascari and Parabolica), on the outside of the corner ahead. They are placed from the F1's speed profile whatever car is driven, so they never move. Where corners come too close together (chicanes), only the boards past the exit of the previous corner are kept, and none stands on another part of the track. The panel's inner edge is 1 m past the outer edge of the shoulder (`road.halfWidth + 1` from the centreline: half the track, the kerb and the 7 m shoulder, about 9 m from the edge of the tarmac); on street circuits it stands just behind the barrier, its inner edge flush with the barrier's face. The boards are merged into the trackside mesh (no extra draw call). Placements (`s` along the lap, side) are plain data in `src/world/trackside.ts`, apart from the geometry, for the rest of the trackside dressing to reuse.
-- **Timer** (`src/world/lapTimer.ts`): you start with a flying lap, 260 m before the line. The line crossing is interpolated within the simulation step. A lap is invalid if you leave the paved area, cross the line backwards, cut the track or use R. The best lap is saved for each circuit and each car.
+- **Timer**: lap and sector times, live delta and ghost (see [Timer](#timer) below).
 
 - **Real elevation and landscape** (`src/world/circuitElevation.ts`): altitudes come from a digital elevation model (EU-DEM 25 m in Europe, SRTM 30 m elsewhere), queried through the [OpenTopoData](https://www.opentopodata.org/) API. There is a point every 20 m along the track and a 150 m grid extending 1.2 km around the circuit.
   - These models see the tops of buildings, trees and bridges. The track profile therefore goes through a morphological opening (which flattens bumps shorter than 200 m, like the buildings along street circuits), then a sliding median (180 m) and smoothing. The gradient is then capped at 18 %, like Raidillon.
@@ -191,6 +191,17 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 - **Night on circuits**: every circuit has street lights, switched on at dusk, and warm overall lighting that rises with the night, like the floodlights of night races (Singapore has about 1,500). The F1 car has no headlights, like the real ones, which never had any: only its red rear light. Road cars keep theirs.
 - **Race time**: with the slow cycle, a circuit starts at its Grand Prix start time (3 pm in Europe, 5:12 pm in Abu Dhabi, 8:30 pm for night races). A fixed hour chosen in the settings is respected.
 
+### Timer
+
+Pure logic with no three.js or DOM (`src/world/lapTimer.ts`, `sectors.ts`, `ghost.ts`, `lapTiming.ts`), fed every simulation step with the car's arc length and pose, so a game server can time a race with the same code. The HUD (`src/ui/hud.ts`) and the ghost's mesh (`src/vehicle/ghostCar.ts`) only read it.
+
+- **Laps**: you start with a flying lap, 260 m before the line. The line crossing is interpolated within the simulation step. A lap is invalid if you leave the paved area, cross the line backwards, cut the track or use R. The best lap is saved for each circuit and each car.
+- **Sectors**: three per circuit, a third of the lap each unless `SECTOR_OVERRIDES` (`src/world/sectors.ts`, empty for now) gives the real boundaries. Each sector time is interpolated at its boundary like the line. Colours as on an F1 timing screen, adapted to solo play: **purple** for the best time ever set in that sector on this circuit with this car (saved), **green** for the best of the session, **yellow** for slower. A sector gets its colour when it closes; the lap just completed stays on screen for 4 s. An invalid lap shows its sectors in yellow and sets no record (sector records are only committed at the line, for a valid lap).
+- **Live delta**: next to the sectors, the gap to the reference lap at the same point of the track (`−0.214` in green when ahead, `+0.388` in red when behind), from the lap time the reference reached every 5 m from the line (interpolated). No delta until a reference lap exists.
+- **Reference lap and ghost**: the best valid lap with a recording. It drives the delta and the ghost, a translucent copy of your car (no shadow, no collision) that replays it in phase with your lap in progress. In cockpit view it fades out within 12 m and disappears within 4 m. "Ghost (best lap)" in the settings hides it (on by default). A best lap saved before ghosts existed has no recording: the first valid lap of the session becomes the reference, then any faster one.
+- **Ghost format** (`src/world/ghost.ts`, `version: 1`): replay data independent of rendering. A pose every 6 simulation steps (20 per second): position (1 cm), heading (1e-4 rad, unwrapped), steering, body roll and pitch, ground roll and pitch (0.005 rad), plus the lap time every 5 m (1 ms). Values are quantised when recorded, so a ghost replays the same whether just driven or loaded. Stored as JSON whose two streams are base64 varints of the 2nd differences (position, heading) or 1st differences (the rest): about 34 KB for a lap of Spa (7 km, 2:10) and 24 KB for Monaco. Replay uses Catmull-Rom on position and heading.
+- **Storage**: in `localStorage`, per circuit and car, next to the best lap: one key per ghost (`route-douce-ghost-v1:<circuit>:<car>`) and the sector records. If storage is unavailable or full, they just last for the session. A ghost recorded on a lap of another length (a circuit whose layout changed) is dropped.
+
 ### Trackside data
 
 What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in track coordinates: `s` along the lap, `u` from the centreline on each side. Types and lookups (`surfaceAt`, `barriersNear`, `loadTrackside`) are in `src/world/tracksideData.ts`, with no three.js or DOM so a game server can share them. Not used in game yet. The full details are in the header of `scripts/build-trackside.ts`.
@@ -210,7 +221,8 @@ src/
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system
   modes/     one config per mode (road, car and its sound, traffic, camera)
-  world/circuit*.ts, lapTimer.ts   real circuits: data, lap building, dressing, timer
+  world/circuit*.ts   real circuits: data, lap building, dressing
+  world/lapTimer.ts, sectors.ts, ghost.ts, lapTiming.ts   timer: laps, sectors, delta, ghost recording (pure)
   ui/        menu, HUD, settings panel, touch controls, styles
   game.ts    orchestration
 tests/       Vitest tests of the pure functions

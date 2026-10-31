@@ -450,6 +450,51 @@ button.ghost:hover {
 .hud .drift-angle {
   font-variant-numeric: tabular-nums;
 }
+/* Sector times coloured as on an F1 timing screen, then the live delta. */
+.hud .timing {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.hud .timing:empty {
+  display: none;
+}
+.hud .sector {
+  min-width: 46px;
+  padding: 2px 6px 1px;
+  border-radius: 5px;
+  border-top: 3px solid rgba(246, 241, 231, 0.18);
+  background: rgba(10, 12, 18, 0.32);
+  color: var(--ink-dim);
+  text-align: center;
+}
+.hud .sector.purple {
+  border-top-color: #b468ff;
+  color: #dcbfff;
+}
+.hud .sector.green {
+  border-top-color: #3fd68a;
+  color: #b4f0cf;
+}
+.hud .sector.yellow {
+  border-top-color: #f2c94c;
+  color: #f7e3a6;
+}
+.hud .delta {
+  margin-left: 6px;
+  font-size: 17px;
+  font-weight: 300;
+  color: var(--ink);
+}
+.hud .delta.ahead {
+  color: #5fe39b;
+}
+.hud .delta.behind {
+  color: #ff6f61;
+}
 .hint {
   position: fixed;
   bottom: 26px;
