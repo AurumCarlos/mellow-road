@@ -89,7 +89,7 @@ export const DEFAULT_AMBIENT: Readonly<TyreAmbient> = { air: 25, track: 35 };
 export const TYRE_COMPOUNDS: Readonly<Record<CompoundId, TyreCompound>> = {
   soft: { id: 'soft', name: 'Soft', letter: 'S', color: '#e8443a', grip: 1, window: [90, 110], heat: 0.96, inertia: 0.9, wear: 3.4e-8, cliff: 0.7 },
   medium: { id: 'medium', name: 'Medium', letter: 'M', color: '#f2c84b', grip: 0.988, window: [95, 115], heat: 1, inertia: 1, wear: 2.3e-8, cliff: 0.7 },
-  hard: { id: 'hard', name: 'Hard', letter: 'H', color: '#f2f2f2', grip: 0.98, window: [100, 120], heat: 1.04, inertia: 1.5, wear: 1.6e-8, cliff: 0.7 },
+  hard: { id: 'hard', name: 'Hard', letter: 'H', color: '#f2f2f2', grip: 0.977, window: [100, 120], heat: 1.04, inertia: 1.5, wear: 1.6e-8, cliff: 0.7 },
   // Highway and drift cars: a window wide enough never to leave it, and no wear, so they drive exactly as before.
   road: { id: 'road', name: 'Road', letter: 'R', color: '#9aa0a6', grip: 1, window: [-100, 400], heat: 1, inertia: 1, wear: 0, cliff: 0.7 },
 };
