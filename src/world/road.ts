@@ -5,6 +5,9 @@ import type { CircuitLap } from './circuit';
 
 /** Distance between centreline samples (m). */
 export const DS = 2;
+/** Height of the kerbs and of the shoulders above the road plane (the strips of roadMesh's profile). */
+export const KERB_DY = 0.05;
+export const SHOULDER_DY = -0.02;
 const CELL = 32;
 
 export interface RoadProjection {
@@ -92,6 +95,14 @@ export class RoadPath {
   /** Distance from centreline to the outer edge of the shoulder. */
   get halfWidth(): number {
     return this.params.width / 2 + this.params.shoulder + (this.params.kerbs ? 1.2 : 0);
+  }
+
+  /** Height of the drawn strip at u above the road plane: kerbs stand proud, shoulders sit a little lower. */
+  surfaceDy(u: number): number {
+    const p = this.params;
+    const a = Math.abs(u);
+    if (a <= p.width / 2) return 0;
+    return p.kerbs && a <= p.width / 2 + 1.2 ? KERB_DY : SHOULDER_DY;
   }
 
   /** Raw curvature from noise; straights appear where |noise| is below the dead-zone. */
