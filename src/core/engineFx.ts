@@ -46,6 +46,8 @@ export class EngineFx {
   private blip = 0;
   /** The shift in progress is an upshift. */
   private upshifting = false;
+  /** Throttle before the shift in progress cut the drive. */
+  private held = 0;
   private ctx: BaseAudioContext | null = null;
   private noise: AudioBuffer | null = null;
   private out: AudioNode | null = null;
@@ -92,8 +94,11 @@ export class EngineFx {
     // Back on the throttle: the overrun crackle stops.
     if (f.throttle > 0.5) this.cancel('pop');
     this.blip *= Math.exp(-dt / BLIP_DECAY);
+    // During an upshift the drive is cut but, short of shiftCut, the note keeps the load it had.
+    if (!f.shifting) this.held = f.throttle;
+    const load = f.shifting && this.upshifting ? Math.max(f.throttle, this.held * (1 - snd.shiftCut)) : f.throttle;
     return {
-      throttle: Math.max(f.throttle, this.blip),
+      throttle: Math.max(load, this.blip),
       level: f.shifting && this.upshifting ? 1 - snd.shiftDip : 1,
       chop: this.detector.atLimiter ? LIMITER_DEPTH : 0,
     };
@@ -104,6 +109,7 @@ export class EngineFx {
     this.detector.reset();
     this.cancel();
     this.blip = 0;
+    this.held = 0;
     return { throttle, level: 1, chop: 0 };
   }
 

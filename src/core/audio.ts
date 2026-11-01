@@ -1,4 +1,4 @@
-import { EngineFx, type EngineFxFrame, type SoundEventCounts } from './engineFx';
+import { EngineFx, type EngineFxFrame, type EngineShape, type SoundEventCounts } from './engineFx';
 import { clamp } from './math';
 
 /** The driven car's state for a frame, plus what the rest of the mix needs. */
@@ -39,15 +39,16 @@ export const ENGINE_BANKS: Record<string, EngineLoop[]> = {
   ],
   // Built by scripts/build-engine-loops.cjs: a V6 race engine low down, a 2012
   // F1 V8 high up, spaced so the loudest loop never plays below 0.8× or above
-  // 1.25× its recorded speed between idle and the redline.
+  // 1.25× its recorded speed between idle and the redline. No gearshift sweeps
+  // through a crossfade: the top loop alone covers ~10 100 rpm to the limiter
+  // (upshifts drop from 12 300 to ~10 400 rpm), the one below ~8 200 to
+  // ~10 100 rpm (downshifts under braking land between 8 800 and 9 900).
   f1: [
-    { file: 'f1_v6_a', rpm: 3767, cyl: 6 },
-    { file: 'f1_v6_b', rpm: 5715, cyl: 6 },
-    { file: 'f1_v6_c', rpm: 7035, cyl: 6 },
-    { file: 'f1_v8_a', rpm: 6604, cyl: 8 },
-    { file: 'f1_v8_b', rpm: 7140, cyl: 8 },
-    { file: 'f1_v8_c', rpm: 8053, cyl: 8 },
-    { file: 'f1_v8_d', rpm: 8770, cyl: 8 },
+    { file: 'f1_v6_a', rpm: 3767.7, cyl: 6 },
+    { file: 'f1_v6_b', rpm: 5714.7, cyl: 6 },
+    { file: 'f1_v6_c', rpm: 7037.2, cyl: 6 },
+    { file: 'f1_v8_a', rpm: 7140.9, cyl: 8 },
+    { file: 'f1_v8_b', rpm: 8048.1, cyl: 8 },
   ],
 };
 
@@ -58,24 +59,36 @@ export interface LoopMix {
 }
 
 /**
- * Equal-power crossfade between the two loops whose firing frequencies
- * bracket the engine's (rpm·cylinders), each one resampled to match it.
+ * Share of the (log) interval between two neighbouring loops over which they
+ * crossfade, centred on its middle; 1 by default. The F1 loops are strongly
+ * tonal: two of them pitched to the same firing frequency beat against each
+ * other (their fundamentals drift in and out of phase, the note swells and
+ * drops out), so they overlap only briefly.
  */
-export function bankMix(loops: EngineLoop[], rpm: number, cylinders: number): LoopMix[] {
+export const CROSSFADE_WIDTH: Record<string, number> = { f1: 0.25 };
+
+/**
+ * Equal-power crossfade between the two loops whose firing frequencies
+ * bracket the engine's (rpm·cylinders), each one resampled to match it. The
+ * crossfade spans `width` of the interval between them, around its middle.
+ */
+export function bankMix(loops: EngineLoop[], rpm: number, cylinders: number, width = 1): LoopMix[] {
   const fire = Math.max(rpm, 300) * cylinders;
   const x = Math.log(fire);
   const pts = loops.map((l) => Math.log(l.rpm * l.cyl));
+  // Position between loops a and b (0 at a, 1 at b), squeezed into the crossfade zone.
+  const fade = (a: number, b: number) => clamp(((x - pts[a]) / (pts[b] - pts[a]) - 0.5) / width + 0.5, 0, 1) * Math.PI * 0.5;
   return loops.map((l, i) => {
     let weight: number;
-    if (x <= pts[i]) weight = i === 0 ? 1 : Math.sin(clamp((x - pts[i - 1]) / (pts[i] - pts[i - 1]), 0, 1) * Math.PI * 0.5);
-    else weight = i === pts.length - 1 ? 1 : Math.cos(clamp((x - pts[i]) / (pts[i + 1] - pts[i]), 0, 1) * Math.PI * 0.5);
+    if (x <= pts[i]) weight = i === 0 ? 1 : Math.sin(fade(i - 1, i));
+    else weight = i === pts.length - 1 ? 1 : Math.cos(fade(i, i + 1));
     return { weight, rate: clamp(fire / (l.rpm * l.cyl), 0.25, 3) };
   });
 }
 
 /** The loudest loop of a bank at an engine speed, and the rate it plays at. */
-export function dominantLoop(loops: EngineLoop[], rpm: number, cylinders: number): { file: string; rate: number } | null {
-  const mix = bankMix(loops, rpm, cylinders);
+export function dominantLoop(loops: EngineLoop[], rpm: number, cylinders: number, width = 1): { file: string; rate: number } | null {
+  const mix = bankMix(loops, rpm, cylinders, width);
   let best = -1;
   for (let i = 0; i < mix.length; i++) if (best < 0 || mix[i].weight > mix[best].weight) best = i;
   return best < 0 ? null : { file: loops[best].file, rate: mix[best].rate };
@@ -83,6 +96,17 @@ export function dominantLoop(loops: EngineLoop[], rpm: number, cylinders: number
 
 /** Level of the recorded engine relative to the rest of the mix. */
 const SAMPLE_LEVEL = 0.45;
+
+/**
+ * Time constants (s) of the engine's level changes: the engine bus (shift dip,
+ * limiter chop) and the load heard in the recordings (throttle).
+ */
+export const ENGINE_SMOOTHING = { bus: 0.02, load: 0.05 };
+
+/** Target gains of the engine bus and of the recorded engine for a frame's shape. */
+export function engineLevels(shape: EngineShape): { bus: number; samples: number } {
+  return { bus: shape.level * (1 - shape.chop), samples: SAMPLE_LEVEL * (0.4 + 0.6 * shape.throttle) };
+}
 
 /** Recorded tyre squeal (see public/sounds/CREDITS.md) and its level at a full slide. */
 const SQUEAL_FILE = 'tyre_squeal';
@@ -384,7 +408,7 @@ export class AudioEngine {
     // Events are detected even before the context exists, so the counters stay meaningful.
     const audible = ctx !== null && f.active && this.volume > 0 && ctx.state === 'running';
     const shape = f.active ? this.car.update(dt, f, audible) : this.car.idle(f.throttle);
-    const top = ENGINE_BANKS[f.bank] ? dominantLoop(ENGINE_BANKS[f.bank], f.rpm, f.sound.cylinders) : null;
+    const top = ENGINE_BANKS[f.bank] ? dominantLoop(ENGINE_BANKS[f.bank], f.rpm, f.sound.cylinders, CROSSFADE_WIDTH[f.bank]) : null;
     this.loopInfo = top && { rpm: Math.round(f.rpm), file: top.file, rate: +top.rate.toFixed(3) };
     if (!ctx) return;
     const t = ctx.currentTime;
@@ -395,7 +419,8 @@ export class AudioEngine {
     const th = shape.throttle;
     this.chopLfo.frequency.setTargetAtTime(snd.limiterHz, t, 0.05);
     this.chopDepth.gain.setTargetAtTime(shape.chop, t, 0.01);
-    this.engBus.gain.setTargetAtTime(shape.level * (1 - shape.chop), t, 0.012);
+    const levels = engineLevels(shape);
+    this.engBus.gain.setTargetAtTime(levels.bus, t, ENGINE_SMOOTHING.bus);
 
     const fire = (f.rpm / 60) * (snd.cylinders / 2);
     const mult = [1, 0.5, 2, 1.01];
@@ -409,14 +434,14 @@ export class AudioEngine {
     const sampled = this.layers.length > 0;
     this.engGain.gain.setTargetAtTime(sampled ? 0 : on * (0.045 + th * 0.07), t, tc);
     if (sampled) {
-      const mix = bankMix(this.layers.map((l) => l.loop), f.rpm, snd.cylinders);
+      const mix = bankMix(this.layers.map((l) => l.loop), f.rpm, snd.cylinders, CROSSFADE_WIDTH[this.bank]);
       for (let i = 0; i < this.layers.length; i++) {
         this.layers[i].src.playbackRate.setTargetAtTime(mix[i].rate, t, 0.03);
         this.layers[i].gain.gain.setTargetAtTime(mix[i].weight, t, 0.04);
       }
       // Off throttle the engine is muffled and quieter; on load it opens up.
       this.smpFilter.frequency.setTargetAtTime(1200 + th * (5000 + 6000 * snd.brightness), t, tc);
-      this.smpGain.gain.setTargetAtTime(on * SAMPLE_LEVEL * (0.4 + 0.6 * th), t, tc);
+      this.smpGain.gain.setTargetAtTime(on * levels.samples, t, ENGINE_SMOOTHING.load);
     }
 
     const sp = clamp(f.speed / 70, 0, 1.6);

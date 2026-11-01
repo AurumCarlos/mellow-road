@@ -55,6 +55,13 @@ export interface EngineSound {
   crackTone: number;
   /** How far the engine sound dips while an upshift cuts the drive (0..1). */
   shiftDip: number;
+  /**
+   * How much of the engine's load the sound loses while an upshift cuts the
+   * drive (0..1): 1 is a road gearbox, the note goes dull and quiet as if the
+   * driver lifted; 0 is a seamless racing gearbox, the note keeps its load and
+   * only shiftDip is heard.
+   */
+  shiftCut: number;
   /** Strength of the throttle blip heard on a downshift (0..1). */
   blip: number;
   /** Level of the pops and crackles after a lift-off at high revs (0 = none, 1 = a tuned drift car). */
