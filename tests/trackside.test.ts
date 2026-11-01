@@ -3,7 +3,8 @@ import { buildLap, circuitRoad } from '../src/world/circuit';
 import { CIRCUITS } from '../src/world/circuitData';
 import { DS, RoadPath } from '../src/world/road';
 import { f1 } from '../src/modes/f1';
-import { barriersNear, loadTrackside, surfaceAt, type TracksideData } from '../src/world/tracksideData';
+import { barriersNear, loadTrackside, surfaceAt, type PitLane, type TracksideData } from '../src/world/tracksideData';
+import { isPitLaneLine } from '../scripts/pitLane';
 
 const roadOf = (id: string) => {
   const c = CIRCUITS.find((x) => x.id === id)!;
@@ -186,5 +187,122 @@ describe('trackside data', () => {
       const [xm, zm] = pit.centreline[Math.floor(pit.centreline.length / 2)];
       expect(Math.sign(r.nearest(xm, zm, 100)!.u), id).toBe(pit.side);
     }
+  });
+
+  it('recognises the pit lane names of every language, not the straights or the stands', () => {
+    const named = (name: string) => isPitLaneLine({ highway: 'raceway', name });
+    for (const name of ['Pit Lane', 'Pitlane', 'Pits', 'Pit Road', 'Boxes', 'Boxen', 'Boxengasse', 'Boxenstraße', 'Corsia Box', 'Calle de boxes', 'Stand', 'Stands', 'Voie des stands', 'Sortie des stands', 'Entrée des stands', 'Bokszutca']) {
+      expect(named(name), name).toBe(true);
+    }
+    for (const name of ['Ligne droite des stands', 'Pit Straight', 'Spitzkehre', 'Grandstand', 'Circuit de Monaco', 'IMS Oval - Pit Entry', 'Warmup Lane']) {
+      expect(named(name), name).toBe(false);
+    }
+    expect(isPitLaneLine({ highway: 'raceway', raceway: 'pit_lane' })).toBe(true);
+    expect(isPitLaneLine({ highway: 'service', service: 'pit_lane' })).toBe(true);
+    expect(isPitLaneLine({ highway: 'raceway', pitlane: 'yes' })).toBe(true);
+    // Not a line: a building or an area named like the pits.
+    expect(isPitLaneLine({ building: 'yes', name: 'Boxes' })).toBe(false);
+    expect(isPitLaneLine({ highway: 'raceway', area: 'yes', name: 'Pit Lane' })).toBe(false);
+  });
+
+  it('has a pit lane wherever OpenStreetMap shows one', async () => {
+    const named = ['mc-1929', 'it-1922', 'be-1925', 'gb-1948', 'jp-1962', 'br-1940', 'nl-1948', 'at-1969', 'hu-1986', 'es-1991', 'us-2012', 'bh-2002', 'us-2022', 'az-2016', 'sg-2008', 'mx-1962', 'us-2023', 'qa-2004', 'ae-2009', 'fr-1969', 'fr-1960', 'it-1953', 'de-1932', 'de-1927', 'pt-2008', 'it-1914', 'tr-2005', 'my-1999', 'pt-1972', 'us-1909', 'ar-1952', 'za-1961', 'us-1956'];
+    // Unnamed, recognised by their shape alone.
+    const shaped = ['ca-1978', 'cn-2004', 'sa-2021'];
+    for (const c of CIRCUITS) {
+      const pit = (await load(c.id)).pitLane;
+      expect(pit?.source, c.id).toBe(named.includes(c.id) ? 'osm' : shaped.includes(c.id) ? 'osm-shape' : undefined);
+    }
+  });
+
+  it('keeps every pit lane beside the start straight, from its entry to its exit', async () => {
+    const proj = { s: 0, u: 0, y: 0, h: 0, i: 0 };
+    for (const c of CIRCUITS) {
+      const data = await load(c.id);
+      const pit: PitLane | undefined = data.pitLane;
+      if (!pit) continue;
+      const r = roadOf(c.id);
+      const L = data.length;
+      const wrap = (s: number) => ((s % L) + L) % L;
+      // Exit after the entry, past the start/finish line, less than a third of a lap later.
+      const span = wrap(pit.exitS - pit.entryS);
+      const toLine = wrap(-pit.entryS);
+      expect(span, c.id).toBeGreaterThan(100);
+      expect(span, c.id).toBeLessThan(L / 3);
+      expect(toLine, c.id).toBeLessThanOrEqual(span);
+      // A plausible length, close to the lap distance it covers.
+      let len = 0;
+      for (let k = 1; k < pit.centreline.length; k++) len += Math.hypot(pit.centreline[k][0] - pit.centreline[k - 1][0], pit.centreline[k][1] - pit.centreline[k - 1][1]);
+      expect(len, c.id).toBeGreaterThan(pit.source === 'osm-shape' ? 250 : 200);
+      expect(len, c.id).toBeLessThan(pit.source === 'osm-shape' ? 900 : 1500);
+      expect(len / span, c.id).toBeGreaterThan(0.7);
+      expect(len / span, c.id).toBeLessThan(1.4);
+      // Both ends at the track.
+      for (const [x, z] of [pit.centreline[0], pit.centreline[pit.centreline.length - 1]]) expect(Math.abs(r.nearest(x, z, 100)!.u), c.id).toBeLessThan(40);
+      // Every 2 m along the lane, projected on the lap between its entry and its exit: s moves forwards (15 m back
+      // at most, where the lane leaves the track at an angle), and where it passes the line, the lane runs beside
+      // the start straight on its side.
+      const i0 = Math.round(pit.entryS / DS), spanN = Math.round(span / DS);
+      let top = -Infinity, atLine: number | null = null;
+      for (let k = 0; k + 1 < pit.centreline.length; k++) {
+        const [ax, az] = pit.centreline[k], [bx, bz] = pit.centreline[k + 1];
+        const m = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) / 2));
+        for (let t = 0; t < m; t++) {
+          const x = ax + ((bx - ax) * t) / m, z = az + ((bz - az) * t) / m;
+          let best = 0, bestD = Infinity;
+          for (let j = i0 - 10; j <= i0 + spanN + 10; j++) {
+            const d = (r.x(j) - x) ** 2 + (r.z(j) - z) ** 2;
+            if (d < bestD) [best, bestD] = [j, d];
+          }
+          r.refine(x, z, best, proj);
+          const d = proj.s - pit.entryS;
+          expect(d, `${c.id} at ${x.toFixed(0)}, ${z.toFixed(0)}`).toBeGreaterThan(top - 15);
+          top = Math.max(top, d);
+          if (atLine === null && d >= toLine) atLine = proj.u;
+        }
+      }
+      expect(top, c.id).toBeGreaterThan(span - 30);
+      expect(atLine, c.id).not.toBeNull();
+      expect(Math.abs(atLine!), c.id).toBeGreaterThan(5);
+      expect(Math.abs(atLine!), c.id).toBeLessThan(60);
+      expect(Math.sign(atLine!), c.id).toBe(pit.side);
+      // Only Yas Marina's lane crosses the track away from its ends (its exit passes under it): the drivable pit
+      // lane will have to leave that one out.
+      const turn = (o: number[], a: number[], b: number[]) => Math.sign((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]));
+      let crosses = false;
+      for (let k = 0, run = 0; k + 1 < pit.centreline.length; k++) {
+        const p = pit.centreline[k], q = pit.centreline[k + 1];
+        const seg = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        if (run > 100 && run + seg < len - 100) {
+          for (const j of r.samplesInBox(Math.min(p[0], q[0]) - 3, Math.min(p[1], q[1]) - 3, Math.max(p[0], q[0]) + 3, Math.max(p[1], q[1]) + 3)) {
+            const u = [r.x(j), r.z(j)], v = [r.x(j + 1), r.z(j + 1)];
+            if (turn(u, v, p) * turn(u, v, q) < 0 && turn(p, q, u) * turn(p, q, v) < 0) crosses = true;
+          }
+        }
+        run += seg;
+      }
+      expect(crosses, c.id).toBe(c.id === 'ae-2009');
+    }
+  }, 300000);
+
+  it('has the pit lane of Monaco by the harbour, from after La Rascasse to before Sainte-Dévote', async () => {
+    const r = roadOf('mc-1929');
+    const pit = (await load('mc-1929')).pitLane!;
+    const n = r.loop!.n, kappa = r.loop!.kappa;
+    // The corners of the lap (tighter than 40 m), in order: Sainte-Dévote first, La Rascasse and Antony Noghes last.
+    const corners: [number, number][] = [];
+    for (let i = 0; i < n; ) {
+      let j = i;
+      while (j < n && Math.abs(kappa[j]) >= 1 / 40 && Math.sign(kappa[j]) === Math.sign(kappa[i])) j++;
+      if (j > i) corners.push([i * DS, j * DS]);
+      i = Math.max(j, i + 1);
+    }
+    const [steDevote, rascasse, noghes] = [corners[0], corners[corners.length - 2], corners[corners.length - 1]];
+    expect(pit.source).toBe('osm');
+    expect(pit.entryS).toBeGreaterThan(rascasse[1]);
+    expect(pit.entryS).toBeLessThan(noghes[0]);
+    expect(pit.exitS).toBeLessThan(steDevote[1]);
+    // The harbour lies east of the start/finish line (x grows eastwards).
+    expect(r.toWorld(0, pit.side * 30).x).toBeGreaterThan(r.toWorld(0, -pit.side * 30).x);
   });
 });
