@@ -1,7 +1,6 @@
 import { clamp, KMH, lerp, smoothstep, wrapAngle } from '../core/math';
 import { KERB_WIDTH } from './kerbs';
-import { DS, SHOULDER_DY, type RoadPath, type RoadProjection } from './road';
-import { rowPoint } from './roadMesh';
+import { DS, rowPoint, SHOULDER_DY, type RoadPath, type RoadProjection } from './road';
 import { CorridorJoin } from './sideCorridor';
 import type { Barrier, Footprint, PitLane, PitLaneSource, Side, SurfaceZone, TracksideData } from './tracksideData';
 

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { hash1 } from '../core/rng';
 import { GeomBuilder } from './geom';
 import { isHump, KERB_WIDTH, kerbCuts, type KerbType } from './kerbs';
-import { DS, SHOULDER_DY, type RoadPath } from './road';
+import { DS, rowPoint, SHOULDER_DY, type RoadPath } from './road';
 
 /** Samples per road chunk (100 m). */
 export const CHUNK_SAMPLES = 50;
@@ -120,21 +120,6 @@ export interface RoadHooks {
   corridorColor?: number;
   /** Nothing may stand at (sample i, u) (light posts on the pit lane). */
   keepClear?: (i: number, u: number) => boolean;
-}
-
-/**
- * Point of the lap's mesh at sample i, u across, dy up (world metres): the
- * corner every row of the road mesh is built from. Real hairpins are tighter
- * than the paved width: the inner edge is kept from folding over.
- */
-export function rowPoint(road: RoadPath, i: number, u: number, dy: number): number[] {
-  const h = road.h(i);
-  if (road.loop) {
-    const k = road.curvature(i * DS);
-    if (k * u > 0.85) u = 0.85 / k;
-  }
-  const bank = road.loop ? road.loop.bank[((i % road.loop.n) + road.loop.n) % road.loop.n] * u : 0;
-  return [road.x(i) + Math.cos(h) * u, road.y(i) + bank + dy, road.z(i) - Math.sin(h) * u];
 }
 
 /**

@@ -499,3 +499,18 @@ export class RoadPath {
     return wrapAngle(heading - roadHeading);
   }
 }
+
+/**
+ * Point of the lap's mesh at sample i, u across, dy up (world metres): the
+ * corner every row of the road mesh is built from. Real hairpins are tighter
+ * than the paved width: the inner edge is kept from folding over.
+ */
+export function rowPoint(road: RoadPath, i: number, u: number, dy: number): number[] {
+  const h = road.h(i);
+  if (road.loop) {
+    const k = road.curvature(i * DS);
+    if (k * u > 0.85) u = 0.85 / k;
+  }
+  const bank = road.loop ? road.loop.bank[((i % road.loop.n) + road.loop.n) % road.loop.n] * u : 0;
+  return [road.x(i) + Math.cos(h) * u, road.y(i) + bank + dy, road.z(i) - Math.sin(h) * u];
+}

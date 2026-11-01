@@ -2,8 +2,7 @@ import * as THREE from 'three';
 import { obox } from './circuitDecor';
 import { GeomBuilder } from './geom';
 import { LINE_WIDTH, SLOT, type PitLaneLayout } from './pitLane';
-import { DS } from './road';
-import { rowPoint } from './roadMesh';
+import { DS, rowPoint } from './road';
 import type { Terrain } from './terrain';
 import type { Footprint } from './tracksideData';
 
