@@ -3,7 +3,9 @@ import { hashString } from '../core/rng';
 import { f1 } from '../modes/f1';
 import type { ModeConfig } from '../modes/types';
 import { buildLap, circuitRoad } from './circuit';
-import { brakeBoards } from './brakeBoards';
+import { buildBarrierMesh, type BarrierMesh } from './barrierMesh';
+import { buildBarrierSet, type BarrierSet } from './barriers';
+import { behindBarriers, brakeBoards, type BrakeBoard } from './brakeBoards';
 import { buildCircuitDecor } from './circuitDecor';
 import { buildCity, loadCity, loadedCity, seaTest, type CityData } from './cityScenery';
 import type { CircuitData } from './circuitData';
@@ -54,6 +56,15 @@ export class World {
    * there from the start).
    */
   trackside: TracksideData | null = null;
+  /**
+   * The circuit's barriers and grandstands as the physics hits them (laid
+   * out from `trackside`); null without data. Street circuits only get their
+   * stands from it: their walls come with the road (RoadParams.rails).
+   */
+  barriers: BarrierSet | null = null;
+  private barrierMesh: BarrierMesh | null = null;
+  /** Brake marker boards, as placed from the F1's racing line (before the trackside data moves any). */
+  private boards: BrakeBoard[] = [];
   /** Trackside surfaces painted on the ground (gravel, run-offs…). */
   private tracksideGround: TracksideGround | null = null;
   private tracksideMat = tracksideGroundMaterial();
@@ -96,9 +107,7 @@ export class World {
         this.group.add(chunk.group);
       }
       // Brake boards are placed from the F1's speed profile, whatever car is driven.
-      const boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
-      this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards);
-      this.group.add(this.decor.group);
+      this.boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
       if (circuit) {
         // Not preloaded yet: the city comes when it arrives, and the terrain is redone for its coastline.
         this.onLoad(loadedCity(circuit.id), loadCity(circuit.id), (data, late) => {
@@ -107,7 +116,20 @@ export class World {
         });
         this.onLoad(loadedTrackside(circuit.id), loadTrackside(circuit.id), (data) => this.addTrackside(data));
       }
+      if (!this.decor) this.buildDecor();
     }
+  }
+
+  /** (Re)builds the circuit's dressing: it makes room for the real stands and barriers once the data is there. */
+  private buildDecor(): void {
+    if (this.decor) {
+      this.group.remove(this.decor.group);
+      this.decor.dispose();
+    }
+    const set = this.barriers;
+    const boards = set ? behindBarriers(this.road, this.boards, set) : this.boards;
+    this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards, set?.stands);
+    this.group.add(this.decor.group);
   }
 
   /**
@@ -122,10 +144,17 @@ export class World {
     });
   }
 
-  /** The circuit's trackside data: the physics reads it from now on, and the ground shows its surfaces. */
+  /**
+   * The circuit's trackside data: the physics reads it from now on (surfaces,
+   * barriers), the ground shows its surfaces, the barriers and stands rise.
+   */
   private addTrackside(data: TracksideData): void {
     this.trackside = data;
+    this.barriers = buildBarrierSet(this.road, data);
     this.buildTracksideGround();
+    this.barrierMesh = buildBarrierMesh(this.road, this.terrain, this.barriers, { solid: this.sceneryMats.props, fence: this.roadMats.fence }, this.quality.shadows);
+    this.group.add(this.barrierMesh.group);
+    this.buildDecor();
   }
 
   /** (Re)builds the painted surfaces: they lie on the terrain, whose facets depend on the quality. */
@@ -291,6 +320,7 @@ export class World {
     this.decor?.dispose();
     this.city?.dispose();
     this.tracksideGround?.dispose();
+    this.barrierMesh?.dispose();
     this.highway?.dispose();
     this.disposed = true;
     this.chunks.clear();

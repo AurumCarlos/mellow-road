@@ -3,6 +3,7 @@ import { clamp, dampFactor, lerp, lerpAngle, smoothstep } from '../core/math';
 import type { ModeConfig, RoadParams } from '../modes/types';
 import { resolveContact, staticBody, type Body } from '../traffic/impulse';
 import { corners, type OBB } from '../traffic/sat';
+import { deepestContact, type BarrierContact, type BarrierSet } from '../world/barriers';
 import type { RoadProjection } from '../world/road';
 import { TILE } from '../world/scenery';
 import { baseSurface, surfaceAt, type TracksideData } from '../world/tracksideData';
@@ -56,6 +57,7 @@ export class Player {
   readonly tailMat = new THREE.MeshBasicMaterial({ vertexColors: true });
   private body: Body = { x: 0, z: 0, vx: 0, vz: 0, w: 0, invMass: 0, invInertia: 0 };
   private cs: number[] = [];
+  private contact: BarrierContact = { x: 0, z: 0, nx: 0, nz: 0, depth: 0 };
   /** Barrier gaps on the right (motorway slip roads), set from the world. */
   railGapAt: ((s: number) => boolean) | null = null;
   /** Road profile of the current world (a circuit overrides the mode's own). */
@@ -287,7 +289,33 @@ export class Player {
     for (let i = 0; i < SUBSTEPS; i++) ph.step(sub, ctl, assists);
     this.distance += Math.max(0, ph.vx) * dt;
     this.updateObb();
-    return this.rp.rails ? this.rails() : 0;
+    const rails = this.rp.rails ? this.rails() : 0;
+    return world.barriers ? Math.max(rails, this.barriers(world.barriers)) : rails;
+  }
+
+  /**
+   * Barriers and grandstands of the circuit's trackside data: the deepest
+   * contact of the body is resolved like a wall contact, then the next, a
+   * few times (a car can touch two walls at once, in a corner of them).
+   */
+  private barriers(set: BarrierSet): number {
+    const ph = this.phys;
+    const c = this.contact;
+    let maxJ = 0;
+    for (let k = 0; k < 4; k++) {
+      corners(this.obb, this.cs);
+      if (!deepestContact(set, this.obb, this.cs, this.prev.x, this.prev.z, this.proj.y, c)) break;
+      const b = this.body;
+      b.x = ph.x; b.z = ph.z; b.vx = ph.velX; b.vz = ph.velZ; b.w = ph.r;
+      const j = resolveContact(b, staticBody(c.x + c.nx, c.z + c.nz), c.x, c.z, c.nx, c.nz, 0.15, 0.3);
+      ph.setWorldVelocity(b.vx, b.vz);
+      ph.r = b.w;
+      ph.x -= c.nx * c.depth;
+      ph.z -= c.nz * c.depth;
+      maxJ = Math.max(maxJ, j);
+      this.updateObb();
+    }
+    return maxJ;
   }
 
   /** Guard rails: resolve each body corner that crosses a rail like a wall contact. */
