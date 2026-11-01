@@ -155,6 +155,22 @@ export class Input {
     return pad;
   }
 
+  /**
+   * Shakes the gamepad in use for `ms` (dual rumble: `strong` the heavy
+   * motor, `weak` the light one, 0 … 1). Does nothing, without error, where
+   * the browser or the pad cannot vibrate.
+   */
+  rumble(strong: number, weak: number, ms: number): void {
+    const pad = this.padIndex < 0 ? null : Input.pads()[this.padIndex];
+    const act = pad?.vibrationActuator as GamepadHapticActuator | null | undefined;
+    if (!act || typeof act.playEffect !== 'function') return;
+    try {
+      act.playEffect('dual-rumble', { duration: ms, startDelay: 0, strongMagnitude: clamp(strong, 0, 1), weakMagnitude: clamp(weak, 0, 1) }).catch(() => {});
+    } catch {
+      // Not supported by this pad or browser after all.
+    }
+  }
+
   update(dt: number, speed: number): void {
     // --- Gamepad ---
     let padSteer = 0;

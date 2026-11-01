@@ -3,6 +3,7 @@ import { AudioEngine } from './core/audio';
 import { Input } from './core/input';
 import { Loop } from './core/loop';
 import { clamp, G, KMH, wrapAngle } from './core/math';
+import { PadRumble, RUMBLE_MS } from './core/padRumble';
 import { tyreWearScale, type RaceRules } from './core/raceRules';
 import { loadBestLap, loadGhost, loadRaceRules, loadSectorBests, loadSettings, QUALITY_PRESETS, saveBestLap, saveGhost, saveRaceRules, saveSectorBests, saveSettings, type Settings } from './core/settings';
 import { MODES, startCompound } from './modes';
@@ -74,6 +75,8 @@ export class Game {
   private lineView = new RacingLineView();
   private input = new Input();
   private audio = new AudioEngine();
+  /** The gamepad's rumble, from the player's car. */
+  private rumble = new PadRumble();
   private settings: Settings;
   /** Rules of the race this player hosts (solo: chosen in the menu). */
   private rules: RaceRules;
@@ -387,6 +390,7 @@ export class Game {
       const k = clamp(impact / (ph.p.mass * 8), 0.1, 1);
       this.cam.kick(0.15 + k * 0.4);
       this.audio.thud(k);
+      this.rumble.hit(k);
       this.impactCooldown = 0.25;
     }
 
@@ -536,7 +540,13 @@ export class Game {
       sound: s.mode.car.engine.sound,
       bank: s.mode.id,
       active: this.state === 'drive',
+      roll: { speed: ph.speed, wheels: s.player.roll, plank: s.player.plank },
     });
+    // The gamepad shakes with the player's car only, while driving.
+    if (this.state === 'drive' && this.settings.padRumble) {
+      const cmd = this.rumble.update(dt, this.audio.rolling);
+      if (cmd) this.input.rumble(cmd.strong, cmd.weak, RUMBLE_MS);
+    } else if (this.rumble.stop()) this.input.rumble(0, 0, RUMBLE_MS);
 
     if (this.state !== 'menu') {
       this.hud.update(dt, {
@@ -588,6 +598,8 @@ export class Game {
       soundEvents: this.audio.eventCounts,
       // Engine rpm, loudest recorded loop and its playback rate (1 = as recorded).
       engineLoop: this.audio.engineLoop,
+      // Rolling sound levels of the last frame (kerbs left/right and their Hz, gravel, grass, sand, plank, lock, scrub).
+      rolling: Object.fromEntries(Object.entries(this.audio.rolling).map(([k, v]) => [k, +v.toFixed(2)])),
       drawCalls: info.render.calls,
       triangles: info.render.triangles,
       geometries: info.memory.geometries,

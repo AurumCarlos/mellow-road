@@ -10,6 +10,8 @@ You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suz
 
 TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised. The F1 bank is five loops cut from two trackside recordings of racing engines, a V6 formula car low in the rev range and a 2012 Formula 1 V8 high up; `scripts/build-engine-loops.cjs` rebuilds them (it tracks the firing frequency through each stretch, resamples it to a steady pitch, cuts whole engine cycles and evens out the level cycle by cycle), and the loudest loop never plays below 0.8× or above 1.25× its recorded speed. Two F1 loops pitched to the same note beat against each other, so they crossfade over a narrow band only, and no gearshift sweeps through a crossfade: the top loop alone covers the upshifts (12 300 down to ~10 400 rpm), the one below it the downshifts under braking (8 800 to 9 900 rpm). So is the rhythm of the drivetrain, in WebAudio: a crack and a dip of the engine on each upshift, a throttle blip on downshifts, pops and crackles when you lift off at high revs, and the chop of the rev limiter. Each mode sets their strength and how much load the note loses while an upshift cuts the drive: none on the F1 (a seamless gearbox, a slight dip under a brief low "tac"), a lift on the road and drift cars; loud pops on the drift car, soft on the road car.
 
+What the wheels roll on is heard too, synthesised from the same noise buffers (nothing to download): the **kerbs** rumble at the rate their ridges pass under the tyres (speed ÷ ridge pitch: 92 Hz on a standard kerb at 100 km/h, 185 Hz at 200), left and right apart, as loud as the number of wheels on them; **gravel** crunches, **grass** rustles, **sand** hisses, on the side of the wheels in it; the floor's **plank** scrapes when an F1 sinks into gravel or sand or bottoms out; a **locked wheel** howls, lower and harsher than the squeal; and the tyres **groan** softly near the limit of grip, the squeal staying for real slides. Each car has its own `RollingFx` (`src/core/rollingFx.ts`), fed what is under its wheels and playing into that car's output, next to its `EngineFx`; which wheel is on what, the lock-ups and the levels come from a pure function (`src/core/rollingLevels.ts`), tested without WebAudio. The **gamepad vibrates** with the player's car (`src/core/padRumble.ts`, dual rumble where the browser and pad allow it): the light motor pulses at the kerb's rhythm folded down into 7–14 Hz (it keeps getting faster with speed within an octave), loose ground and the plank shake both motors, locked wheels judder the heavy one, and a wall impact jolts it as hard as the thud is loud.
+
 ## Commands
 
 ```bash
@@ -17,7 +19,7 @@ npm install
 npm run dev      # runs the game at http://localhost:5173
 npm run build    # type-checks, then builds dist/
 npm run preview  # serves the build
-npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road, engine sound events)
+npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road, kerbs, engine and rolling sound events)
 npm run lint
 ```
 
@@ -42,13 +44,15 @@ With the automatic gearbox, holding the brake at a standstill selects reverse, a
 
 Sound starts on the first click, key press or gamepad button. Some browsers require a click or a key press to allow sound.
 
+The gamepad vibrates on kerbs, loose ground, locked wheels and impacts (setting "Gamepad vibration", on by default). Browsers without the Gamepad haptics API (or pads without motors) simply don't vibrate.
+
 ## Minimap
 
 In the top right, a small map aligned with the direction of travel shows the road about 40 m behind and 150 to 450 m ahead depending on speed. It fades out towards its edges. The line ahead of the car is tinted by how much braking is needed to reach each point at its cornering speed (grip limit, aero included): white if it's fine, amber if you need to brake, red if you need to brake hard. It hides with the rest of the HUD (H or Back) or from the settings.
 
 ## Settings (Esc)
 
-Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator, ghost of the best lap.
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, gamepad vibration, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator, ghost of the best lap.
 
 Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
 
@@ -255,7 +259,7 @@ What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in t
 
 ```
 src/
-  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings, race rules
+  core/      fixed-step loop, input (keyboard, gamepad, touch, rumble), WebAudio audio, per-car engine sound events (gearshifts, pops, limiter) and rolling sounds (kerbs, loose ground, plank, lock-ups), RNG/noise, maths, settings, race rules
   world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system
@@ -281,4 +285,4 @@ At medium quality, measured in the development browser:
 
 Low quality reduces view distance and tree density, and turns off shadows.
 
-For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count, and `soundEvents`: the upshifts, downshifts, high-rev lift-offs (`overrun`) and rev-limiter hits detected since the drive started, plus the exhaust pops actually played (none when the sound is muted). `engineLoop` gives the engine rpm, the loudest recorded loop and its playback rate (1 = as recorded).
+For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count, and `soundEvents`: the upshifts, downshifts, high-rev lift-offs (`overrun`) and rev-limiter hits detected since the drive started, plus the exhaust pops actually played (none when the sound is muted). `engineLoop` gives the engine rpm, the loudest recorded loop and its playback rate (1 = as recorded). `rolling` gives the rolling sound levels of the last frame: kerb rumble on the left and right and its frequency (`kerbHz`), gravel, grass, sand and where they are heard (`loosePan`), plank, lock and scrub (computed with the sound muted too).

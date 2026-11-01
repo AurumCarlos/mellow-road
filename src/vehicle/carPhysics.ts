@@ -32,6 +32,8 @@ export interface WheelInfo {
   slipRatio: number;
   /** 0 = gripping, > 0 past the friction peak (sliding, spinning, locked). */
   slide: number;
+  /** Share of the tyre's grip in use: combined slip over its peak (1 = at the limit, > 1 sliding). */
+  usage: number;
   locked: boolean;
   /** Wheel angular velocity (rad/s). */
   omega: number;
@@ -154,7 +156,7 @@ export class CarPhysics {
     const m = p.mass;
     this.wx = [a, a, -b, -b];
     this.wy = [t, -t, t, -t];
-    this.wheels = this.wx.map(() => ({ fz: 0, slipAngle: 0, slipRatio: 0, slide: 0, locked: false, omega: 0, wx: 0, wz: 0, spin: 0 }));
+    this.wheels = this.wx.map(() => ({ fz: 0, slipAngle: 0, slipRatio: 0, slide: 0, usage: 0, locked: false, omega: 0, wx: 0, wz: 0, spin: 0 }));
     this.axleShare = p.drive === 'rwd' ? [0, 1] : p.drive === 'fwd' ? [1, 0] : [0.4, 0.6];
     this.gearbox = new Gearbox(p);
     this.rpm = p.engine.idleRpm;
@@ -416,6 +418,7 @@ export class CarPhysics {
       w.slipRatio = kappa;
       w.locked = w.omega === 0 && Math.abs(vl) > 0.5;
       w.slide = clamp((f.rho - 1) * Math.min(1, v / 4), 0, 2);
+      w.usage = f.rho;
       w.wx = this.x + sh * this.wx[k] + ch * this.wy[k];
       w.wz = this.z + ch * this.wx[k] - sh * this.wy[k];
       w.spin += w.omega * dt;
