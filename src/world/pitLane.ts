@@ -25,6 +25,17 @@ import type { Barrier, Footprint, PitLane, PitLaneSource, Side, SurfaceZone, Tra
  * plays as if it had none. Pure simulation: no three, no DOM, nothing random.
  */
 
+/**
+ * OpenStreetMap lanes that project but do not drive: kept out until one is
+ * recorded by hand (developer mode, P), which takes their place.
+ */
+const HELD: Record<string, string> = {
+  // Its exit turns back round the inside of La Source: a car following it leaves the lane there (tests/pitLane.test.ts).
+  'be-1925': 'its exit round the inside of La Source does not hold a car yet (record it by hand)',
+  // Its entry cuts inside the corner so sharply that the lane overlaps itself there (it would flicker, 8 cm off the wheels).
+  'fr-1969': 'its entry overlaps itself inside the corner (record it by hand)',
+};
+
 /** Pit lane speed limit (km/h), as at most Grands Prix. */
 export const PIT_LIMIT_KMH = 80;
 /** Circuits where the limit is lower, each with its source. */
@@ -57,12 +68,18 @@ const WALL_INSET = 0.35;
 export const LINE_WIDTH = 0.3;
 /** A line starts where the lane's centre is this far past it (m): the whole fast lane is across, and a car following the lane too. */
 const LINE_CLEAR = SIZE.fast / 2;
+/** The pit wall starts and ends this many rows inside the walled part (10 m). */
+const WALL_SHORT = 5;
 /** Street circuits: rows the road's wall opens before and after the lane's mouth. */
-const WALL_TAPER = 4;
+const WALL_TAPER = 6;
 /** Along the walled part, the data's centreline may come this close to the kerbs' edge, or over it (m): the lane then gives way. */
 const BRIDGE_TOL = 1;
-/** Along the track, the lane may go back this much (m) where it leaves at an angle. */
+/** Along the track, the lane may go back this much (m) where it leaves at an angle (round a hairpin, Spa's La Source, it is turned down). */
 const BACK_TOL = 15;
+/** Beside the track, a lane moves out by this much at most (m) to leave the pit wall its room. */
+const SHIFT = 5;
+/** The lane eases back onto the data at this rate towards its junctions (m per m along the track, ≈ 27°). */
+const FAN = 0.5;
 /** The lane's centre stays within this distance of the track (m). */
 const MAX_OFFSET = 150;
 /**
@@ -203,6 +220,8 @@ export class PitLaneLayout {
   readonly garages: Footprint[];
   private L: number;
   private grid = new Map<number, number[]>();
+  /** Narrowest the lane gets where it follows its own centreline (m), Infinity where it never does. */
+  narrowest = Infinity;
   /**
    * The data's centreline (world), every metre, with the lap distance from
    * row 0 it projects to (growing): the lane follows it where lap
@@ -466,6 +485,7 @@ export class PitLaneLayout {
         const [inner, outer] = this.bendLimits(pts, arc, want);
         const y = lerp((n0[1] + f0[1]) / 2, (n1[1] + f1[1]) / 2, j / steps);
         const wi = Math.min(c - a, inner), wo = Math.min(b - c, outer);
+        this.narrowest = Math.min(this.narrowest, wi + wo);
         sections.push({ near: [cx - ox * wi, y, cz - oz * wi], far: [cx + ox * wo, y, cz + oz * wo], r: q });
       }
       // Every section past the one before on both edges: where the band would turn back on itself (the lane square
@@ -679,7 +699,9 @@ export class PitLaneLayout {
   walls(): Barrier[] {
     const out: Barrier[] = [];
     const n = this.road.loop!.n;
-    for (let r = this.detached[0]; r < this.detached[1]; r++) {
+    // It starts a little past where the lane comes off the track, and ends a little before it joins it again: a car
+    // turning in or out across a steep mouth clears its end.
+    for (let r = this.detached[0] + WALL_SHORT; r < this.detached[1] - WALL_SHORT; r++) {
       const a = this.wallAt(r), b = this.wallAt(r + 1);
       // Across a fold the lap's coordinates do not hold: the lane runs clear of the track there anyway.
       if (a === null || b === null || this.folds[r] || this.folds[r + 1]) continue;
@@ -788,9 +810,10 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
   // Every metre along the centreline: where it projects on the lap, between the entry and the exit.
   const proj: RoadProjection = { s: 0, u: 0, y: 0, h: 0, i: 0 };
   const ds: number[] = [];
-  const xs: number[] = [];
-  const zs: number[] = [];
   const us: number[] = [];
+  // The path the ribbon follows (PitLaneLayout.path): every point, even those going back along the lap (the lane
+  // round the outside of a hairpin, Spa's La Source), at the furthest lap distance reached so far.
+  const pd: number[] = [], px: number[] = [], pz: number[] = [];
   let hint = -1, top = -Infinity, back = 0, backAt = 0, offset = 0;
   const pts = lane.centreline;
   for (let k = 0; k + 1 < pts.length; k++) {
@@ -798,9 +821,10 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
     const m = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az)));
     for (let t = 0; t < m || (k + 2 === pts.length && t === m); t++) {
       const x = ax + ((bx - ax) * t) / m, z = az + ((bz - az) * t) / m;
-      // Forwards from the last point: past a hairpin, the leg before it is never taken for the lane's.
+      // Forwards from the last point (up to 160 m on: inside a hairpin, the leg after it), never back: past a hairpin,
+      // the leg before it is never taken for the lane's.
       const lo = hint < 0 ? iE - 20 : Math.max(iE - 20, hint - 3);
-      const hi = hint < 0 ? iE + spanN + 20 : Math.min(iE + spanN + 20, hint + 30);
+      const hi = hint < 0 ? iE + spanN + 20 : Math.min(iE + spanN + 20, hint + 80);
       let best = lo, bestD = Infinity;
       for (let j = lo; j <= hi; j++) {
         const dd = (road.x(j) - x) ** 2 + (road.z(j) - z) ** 2;
@@ -810,6 +834,9 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
       road.refine(x, z, best, proj);
       const d = proj.s - lane.entryS;
       offset = Math.max(offset, Math.abs(proj.u));
+      pd.push(Math.max(d, top));
+      px.push(x);
+      pz.push(z);
       if (d <= top) {
         if (top - d > back) [back, backAt] = [top - d, d];
         continue;
@@ -817,8 +844,6 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
       top = d;
       ds.push(d);
       us.push(proj.u);
-      xs.push(x);
-      zs.push(z);
     }
   }
   if (ds.length < 2) return 'its centreline is too short';
@@ -854,6 +879,38 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
   const wallLine = p.width / 2 + (side > 0 ? (p.shoulderLeft ?? p.shoulder) : p.shoulder) - 0.45;
   const clearOf = (p.rails ? wallLine : edge) + WALL_ROOM;
   const near = (r: number) => centre[r] - size.fast / 2;
+
+  // Beside the track, the lane leaves the pit wall its room: OpenStreetMap puts some lanes closer than that, even
+  // over the kerbs (Baku's and Marina Bay's, a few metres off the game's centreline). From where it first runs
+  // beside the track to where it last does, it moves out as far as needed (SHIFT at most), easing back onto the data
+  // at FAN towards both junctions; its path moves with it, wherever lap coordinates hold.
+  // (Beside the track: off its asphalt and running along it, not leaving it or joining it.)
+  const slope = (r: number) => Math.abs(centre[Math.min(rows - 1, r + 3)] - centre[Math.max(0, r - 3)]) / (6 * DS);
+  const beside = (r: number) => centre[r] >= edge - 1 && slope(r) < 0.15;
+  let rA = 0, rB = rows - 1;
+  while (rA < rows && !beside(rA)) rA++;
+  while (rB > rA && !beside(rB)) rB--;
+  const want = clearOf + size.fast / 2;
+  const shifted = new Float64Array(rows);
+  for (let r = 0; r < rows; r++) {
+    const out = Math.max(0, rA - r, r - rB) * DS * FAN;
+    const c = Math.max(centre[r], Math.min(want, centre[r] + SHIFT) - out);
+    shifted[r] = c - centre[r];
+    centre[r] = c;
+  }
+  for (let k = 0; k < pd.length; k++) {
+    const f = (lane.entryS + pd[k]) / DS - a;
+    if (f < 0 || f > rows - 1) continue;
+    const r = Math.min(Math.floor(f), rows - 2);
+    const move = lerp(shifted[r], shifted[r + 1], f - r);
+    if (move < 1e-6) continue;
+    // Square to the track there, as the rows are drawn (inside a tight corner the data's line stays).
+    const c = lerp(centre[r], centre[r + 1], f - r);
+    if (road.curvature(lane.entryS + pd[k]) * side * (c + size.fast / 2 + size.work) > FOLD) continue;
+    const h = road.sample(lane.entryS + pd[k]).h;
+    px[k] += Math.cos(h) * side * move;
+    pz[k] -= Math.sin(h) * side * move;
+  }
 
   // The walled part: one stretch. Where the lane comes closer than the wall needs, even a little over the kerbs
   // (OpenStreetMap is good to a metre or two), the stretch goes on and the lane gives the wall its room.
@@ -910,7 +967,7 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
   }
   if (boxes[1] - boxes[0] < MIN_BOXES) return `it has no straight stretch for the garages (${Math.max(0, Math.round(boxes[1] - boxes[0]))} m)`;
 
-  const layout = new PitLaneLayout(road, id, side, lane.source, { first: ((a % n) + n) % n, centre, detached, boxes, size, path: { d: ds.map((d) => d - rowD(0)), x: xs, z: zs } });
+  const layout = new PitLaneLayout(road, id, side, lane.source, { first: ((a % n) + n) % n, centre, detached, boxes, size, path: { d: pd.map((d) => d - rowD(0)), x: px, z: pz } });
 
   // Where it cuts straight inside a corner: clear of the road mesh, away from its ends and from the garages.
   const folds = layout.folds;
@@ -922,6 +979,8 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
     const d = r * DS;
     if (d >= layout.boxes[0] && d <= layout.boxes[1]) return `it cuts inside a corner along its garages at ${fmt(rowD(r))}`;
   }
+  // Wide enough for a car all along, where it follows its own centreline round a bend.
+  if (layout.narrowest < SQUEEZED - 0.5) return `it turns too sharply for its width (${layout.narrowest.toFixed(1)} m left)`;
   // Every piece faces up: lap coordinates hold all along (or the lane cuts straight across).
   for (const q of layout.pieces) {
     if (q.garage) continue;
@@ -959,6 +1018,8 @@ export function projectPitLane(road: RoadPath, id: string, lane: PitLane): PitLa
 export function pitLaneFor(road: RoadPath, data: TracksideData): PitStatus {
   const lane = data.pitLane;
   if (!lane) return { state: 'none' };
+  const held = HELD[data.id];
+  if (held && lane.source !== 'manual') return { state: 'disabled', source: lane.source, reason: held };
   if (lane.source === 'osm-shape') return { state: 'disabled', source: lane.source, reason: 'found by its shape only, not checked yet (copy it into the manual file to use it)' };
   const out = projectPitLane(road, data.id, lane);
   return typeof out === 'string' ? { state: 'disabled', source: lane.source, reason: out } : { state: 'active', lane: out };
