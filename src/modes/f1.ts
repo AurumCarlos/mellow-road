@@ -66,8 +66,10 @@ export const f1: ModeConfig = {
       idleRpm: 4000,
       redlineRpm: 12800,
       engineBrake: 120,
-      // Seamless-shift crack, short and metallic; some overrun crackle.
-      sound: { cylinders: 6, brightness: 1, shiftCrack: 0.8, crackTone: 4200, shiftDip: 0.5, blip: 0.9, pops: 0.5, limiterHz: 24 },
+      // Seamless shift: the note keeps its load and only dips slightly under a
+      // brief low "tac" while the revs drop; short, light downshift blips (they
+      // come in salvos under braking); little overrun crackle, a fast limiter stutter.
+      sound: { cylinders: 6, brightness: 1, shiftCrack: 0.35, crackTone: 1500, shiftDip: 0.2, shiftCut: 0, blip: 0.3, pops: 0.3, limiterHz: 30 },
     },
     gears: [13, 11, 9.4, 8.1, 7, 6.1, 5.3, 4.7],
     reverseRatio: 12,

@@ -586,6 +586,8 @@ export class Game {
       tyres: s ? { ...s.player.tyres.serialize(), laps: s.player.tyres.history.length } : null,
       // Gearshift / overrun / limiter events since the start of the drive, and pops played.
       soundEvents: this.audio.eventCounts,
+      // Engine rpm, loudest recorded loop and its playback rate (1 = as recorded).
+      engineLoop: this.audio.engineLoop,
       drawCalls: info.render.calls,
       triangles: info.render.triangles,
       geometries: info.memory.geometries,

@@ -24,9 +24,10 @@ export class Gearbox {
   shiftTimer = 0;
   private reverseHold = 0;
   /**
-   * Time left before the automatic gearbox may downshift again, or upshift
-   * after a downshift (prevents hunting). An upshift right after an upshift
-   * is never held back.
+   * Time left before the automatic gearbox may shift back the other way
+   * (prevents hunting). A shift in the same direction as the last one is
+   * never held back: upshifts chain on short gears, downshifts chain under
+   * braking as long as the lower gear does not over-rev.
    */
   private hold = 0;
   /** True when the last automatic shift was an upshift. */
@@ -100,11 +101,14 @@ export class Gearbox {
     if (rpm > this.p.upshiftRpm && this.gear < this.count) {
       // Short gears would otherwise sit on the limiter waiting for the hold.
       if (!held || this.lastAutoUp) this.shiftTo(this.gear + 1);
-    } else if (this.gear > 1 && !held) {
+    } else if (this.gear > 1) {
       const down = this.rpmInGear(vx, this.gear - 1);
       // Downshift when low, or kick down under full throttle if it stays in range.
       const kick = throttle > 0.95 && down < this.p.upshiftRpm * 0.75;
-      if (rpm < this.p.downshiftRpm || kick) this.shiftTo(this.gear - 1);
+      const low = rpm < this.p.downshiftRpm;
+      // Under braking the revs fall through several gears: chain those downshifts.
+      const chain = low && !this.lastAutoUp && down < this.p.engine.redlineRpm;
+      if ((!held && (low || kick)) || chain) this.shiftTo(this.gear - 1);
     }
     if (this.gear !== before) {
       this.lastAutoUp = this.gear > before;

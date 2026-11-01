@@ -1,5 +1,7 @@
 # Engine sound credits
 
+## Road and drift cars
+
 Engine loops taken from the [350Chev](https://github.com/Jxstrr0/350Chev/tree/main/sounds) project
 (`sounds/`, downloaded 2026-10-28). That project trimmed each recording, held it at one measured rpm, cut
 it to whole engine cycles, looped it with a crossfade, normalised loudness and encoded it as mono 96 kbps MP3.
@@ -13,9 +15,26 @@ Every source below is CC0 or public domain, so no attribution is required; it is
 | `i6_idle.mp3` | Drift | BMW 320 (1988) engine (I6) | ninebilly | CC0 1.0 | [Freesound 173005](https://freesound.org/people/ninebilly/sounds/173005/) | 757 |
 | `i6t_rev.mp3` | Drift | Toyota Supra on a chassis dyno, turbo (I6) | editboy23 | CC0 1.0 | [Freesound 496171](https://freesound.org/people/editboy23/sounds/496171/) | 3530 |
 | `v6_rev.mp3` | Drift | Nissan Fuga 350GT VQ35HR (V6) | TTTNIS | Public domain | [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:NISSAN_VQ35HR_engine.ogg) | 4111 |
-| `v8f_idle.mp3` | F1 | Ferrari 360 Spider (flat-plane V8) | PritzProductions | CC0 1.0 | [Freesound 241083](https://freesound.org/people/PritzProductions/sounds/241083/) | 1087 |
-| `v8f_rev.mp3` | F1 | Ferrari 360 Spider (flat-plane V8) | PritzProductions | CC0 1.0 | [Freesound 241083](https://freesound.org/people/PritzProductions/sounds/241083/) | 1657 |
-| `v8f_hi.mp3` | F1 | Ferrari 360 Spider (flat-plane V8) | PritzProductions | CC0 1.0 | [Freesound 241083](https://freesound.org/people/PritzProductions/sounds/241083/) | 4342 |
+
+## F1
+
+Built by `scripts/build-engine-loops.cjs` from Freesound's public HQ preview MP3s (downloaded 2026-10-31). Both
+recordings are trackside, so no stretch holds a steady rpm: for each loop the script tracks the firing frequency
+(the strongest line of the exhaust note) through a short stretch, resamples the stretch to a constant pitch,
+keeps a whole number of engine cycles, blends the tail over the head, evens out its loudness from one engine
+cycle to the next (trackside gusts and reflections otherwise make it pump), normalises it and encodes it as mono
+96 kbps MP3, checking that it decodes back to its exact length. Each loop holds a whole number of periods
+of its firing frequency; the loop rpm is that frequency × 120 / cylinders, and the frequency measured again from
+the finished file agrees within 0.1 %. The V8 was moving away from the microphone, so its rpm reads a
+little low (Doppler shift); what the game uses is the firing frequency, which is exact.
+
+| File | Recording | Author | License | Source | Stretch | Firing | Loop rpm |
+|---|---|---|---|---|---|---|---|
+| `f1_v6_a.mp3` | V6 formula race car at the Fairbairn hillclimb, Canberra (April 2013): pulling away up the hill | Ears68 | CC0 1.0 | [Freesound 185152](https://freesound.org/people/Ears68/sounds/185152/) | 16.9–17.8 s | 188.4 Hz | 3767.7 (V6) |
+| `f1_v6_b.mp3` | same | Ears68 | CC0 1.0 | [Freesound 185152](https://freesound.org/people/Ears68/sounds/185152/) | 19.2–19.9 s | 285.7 Hz | 5714.7 (V6) |
+| `f1_v6_c.mp3` | same, revs held on the line during the burnout | Ears68 | CC0 1.0 | [Freesound 185152](https://freesound.org/people/Ears68/sounds/185152/) | 4.5–5.4 s | 351.9 Hz | 7037.2 (V6) |
+| `f1_v8_a.mp3` | Formula 1 2012 Red Bull Renault V8, demonstration race start at Sydney Motorsport Park (March 2013) | Ears68 | CC0 1.0 | [Freesound 181187](https://freesound.org/people/Ears68/sounds/181187/) | 8.6–10.2 s | 476.1 Hz | 7140.9 (V8) |
+| `f1_v8_b.mp3` | same | Ears68 | CC0 1.0 | [Freesound 181187](https://freesound.org/people/Ears68/sounds/181187/) | 10.65–11.7 s | 536.5 Hz | 8048.1 (V8) |
 
 ## Tyre squeal
 
