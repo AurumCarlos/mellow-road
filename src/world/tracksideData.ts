@@ -54,6 +54,12 @@ export interface Footprint {
   source: TracksideSource;
 }
 
+/**
+ * Where the pit lane comes from: a manual correction, an OpenStreetMap line named or tagged as a pit lane, or
+ * unnamed OpenStreetMap lines recognised by their shape alone (to be checked by eye).
+ */
+export type PitLaneSource = 'manual' | 'osm' | 'osm-shape';
+
 /** The pit lane, from where it leaves the track (entryS) to where it joins it again (exitS, may wrap past the line). */
 export interface PitLane {
   entryS: number;
@@ -64,6 +70,7 @@ export interface PitLane {
   side: Side;
   /** Stretch of the pit boxes, when known. */
   boxS?: [number, number];
+  source: PitLaneSource;
 }
 
 export interface TracksideData {
@@ -95,7 +102,8 @@ export interface PackedTrackside {
   barriers: number[][];
   /** [height, source, x0, z0, x1, z1, …] */
   stands: number[][];
-  pitLane?: { entryS: number; exitS: number; side: Side; boxS?: [number, number]; centreline: number[] };
+  /** source: absent in the files written before it existed, which all came from OSM names. */
+  pitLane?: { entryS: number; exitS: number; side: Side; boxS?: [number, number]; source?: PitLaneSource; centreline: number[] };
 }
 
 const side = (v: number): Side => (v < 0 ? -1 : 1);
@@ -113,7 +121,7 @@ export function unpackTrackside(p: PackedTrackside): TracksideData {
     const { centreline, ...rest } = p.pitLane;
     const pts: [number, number][] = [];
     for (let i = 0; i + 1 < centreline.length; i += 2) pts.push([centreline[i], centreline[i + 1]]);
-    data.pitLane = { ...rest, centreline: pts };
+    data.pitLane = { ...rest, source: rest.source ?? 'osm', centreline: pts };
   }
   return data;
 }

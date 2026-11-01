@@ -20,6 +20,8 @@
 // to a row only while that row's piece of track is the nearest one, so zones never reach over
 // another part of the track, nor past the centre of a tight corner. Objects more than 120 m away,
 // and polygons spanning the track, are ignored. Barriers become runs at a roughly constant u.
+// The pit lane is found by scripts/pitLane.ts: OSM lines named or tagged as one, else unnamed
+// raceways recognised by their shape (source 'osm-shape', to be checked by eye), else none.
 //
 // Manual corrections: scripts/trackside/manual/<id>.json (files starting with "_" are ignored, see
 // _example.json). All fields are optional; s and u in metres as in the game (read them in the game
@@ -37,7 +39,8 @@
 // A range with s0 > s1 wraps past the start/finish line.
 //
 // Prints, per circuit: zones and barriers by source, stands, the share of the trackside covered by
-// OpenStreetMap (first 10 m past the kerbs, then the first 40 m), the pit lane, and the gzipped size of the file.
+// OpenStreetMap (first 10 m past the kerbs, then the first 40 m), the gzipped size of the file, and the pit lane
+// (its source, length and s range, or why each candidate was turned down).
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -47,6 +50,7 @@ import { DS, RoadPath, type RoadProjection } from '../src/world/road';
 import { f1 } from '../src/modes/f1';
 import { computeRacingLine } from '../src/world/racingLine';
 import { brakeBoards } from '../src/world/brakeBoards';
+import { findPitLane, lengthOf } from './pitLane';
 import {
   packTrackside,
   type Barrier,
@@ -255,29 +259,6 @@ function same0(a: Pt, b: Pt) {
   return Math.abs(a[0] - b[0]) < 0.05 && Math.abs(a[1] - b[1]) < 0.05;
 }
 
-/** Douglas-Peucker simplification of an open polyline. */
-function simplify(pts: Pt[], tol: number): Pt[] {
-  if (pts.length < 3) return pts;
-  const keep = new Uint8Array(pts.length);
-  keep[0] = keep[pts.length - 1] = 1;
-  const stack: [number, number][] = [[0, pts.length - 1]];
-  while (stack.length) {
-    const [a, b] = stack.pop()!;
-    const [ax, az] = pts[a], [bx, bz] = pts[b];
-    const len = Math.hypot(bx - ax, bz - az) || 1;
-    let best = -1, far = tol;
-    for (let i = a + 1; i < b; i++) {
-      const d = Math.abs((bx - ax) * (az - pts[i][1]) - (ax - pts[i][0]) * (bz - az)) / len;
-      if (d > far) [far, best] = [d, i];
-    }
-    if (best >= 0) {
-      keep[best] = 1;
-      stack.push([a, best], [best, b]);
-    }
-  }
-  return pts.filter((_, i) => keep[i]);
-}
-
 // ---------------------------------------------------------------------------
 // Nearest lap sample for every square metre within reach of the track.
 
@@ -381,8 +362,6 @@ function barrierKind(b: string): BarrierKind | null {
   return null;
 }
 
-const PIT = /pit/i;
-
 // ---------------------------------------------------------------------------
 // Manual corrections.
 
@@ -392,7 +371,7 @@ interface Manual {
   barriers?: { s0: number; s1: number; side: Side; u: number; kind: BarrierKind }[];
   stands?: { pts: number[]; height: number }[];
   remove?: { what: 'barriers' | 'stands'; s0: number; s1: number; side?: Side }[];
-  pitLane?: PitLane;
+  pitLane?: Omit<PitLane, 'source'>;
 }
 
 /** Whether s lies in [s0, s1], a range that may wrap past the line. */
@@ -819,62 +798,14 @@ function build(c: CircuitData): { data: TracksideData; summary: Summary } {
   }
   for (const m of manual.stands ?? []) stands.push({ pts: m.pts.map(r1), height: m.height, source: 'manual' });
 
-  // --- Pit lane: the raceways named or tagged "pit", chained end to end.
-  let pitLane: PitLane | undefined = manual.pitLane;
-  if (!pitLane) {
-    const pieces = osm.filter((e) => e.type === 'way' && e.tags.highway === 'raceway' && (PIT.test(e.tags.name ?? '') || PIT.test(e.tags.raceway ?? '') || PIT.test(e.tags.service ?? ''))).map((e) => local(e.geometry!));
-    const chains: Pt[][] = [];
-    const close2 = (a: Pt, b: Pt) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1;
-    const left = pieces.slice();
-    while (left.length) {
-      let ch = left.shift()!.slice();
-      for (let grown = true; grown; ) {
-        grown = false;
-        for (let k = 0; k < left.length; k++) {
-          const q = left[k];
-          if (close2(ch[ch.length - 1], q[0])) ch = ch.concat(q.slice(1));
-          else if (close2(ch[ch.length - 1], q[q.length - 1])) ch = ch.concat(q.slice().reverse().slice(1));
-          else if (close2(ch[0], q[q.length - 1])) ch = q.slice(0, -1).concat(ch);
-          else if (close2(ch[0], q[0])) ch = q.slice(1).reverse().concat(ch);
-          else continue;
-          left.splice(k, 1);
-          grown = true;
-          break;
-        }
-      }
-      chains.push(ch);
-    }
-    const lengthOf = (ch: Pt[]) => ch.reduce((a, q, k) => (k ? a + Math.hypot(q[0] - ch[k - 1][0], q[1] - ch[k - 1][1]) : 0), 0);
-    const ends = (ch: Pt[]) => [ch[0], ch[ch.length - 1]].map(([x, z]) => road.nearest(x, z, 60, { s: 0, u: 0, y: 0, h: 0, i: 0 }));
-    // Candidates: both ends at the track, mostly off the track itself (some straights are named "… Pit Straight"),
-    // oriented in the race direction (the exit less than a third of a lap after the entry).
-    const candidates: { ch: Pt[]; a: RoadProjection; b: RoadProjection; span: number }[] = [];
-    for (const ch0 of chains) {
-      let [a, b] = ends(ch0);
-      if (!a || !b || Math.abs(a.u) > 40 || Math.abs(b.u) > 40) continue;
-      const off = ch0.filter(([x, z]) => Math.abs(road.nearest(x, z, 400, proj)?.u ?? 0) > p.width / 2).length;
-      if (off < ch0.length / 2) continue;
-      let ch = ch0;
-      if (wrapS(b.s - a.s) > L / 2) {
-        ch = ch0.slice().reverse();
-        [a, b] = [b, a];
-      }
-      const span = wrapS(b.s - a.s);
-      if (span < L / 3) candidates.push({ ch, a, b, span });
-    }
-    // The F1 pit lane runs past the start/finish line: prefer the chains that do, then the longest.
-    const pastLine = (q: { a: RoadProjection; span: number }) => wrapS(-q.a.s) <= q.span;
-    const best = candidates.sort((q, r) => Number(pastLine(r)) - Number(pastLine(q)) || lengthOf(r.ch) - lengthOf(q.ch))[0];
-    if (best) {
-      const { ch, a, b } = best;
-      let sum = 0;
-      for (const [x, z] of ch) {
-        const r = road.nearest(x, z, 400, proj);
-        if (r) sum += r.u;
-      }
-      pitLane = { entryS: r1(wrapS(a.s)), exitS: r1(wrapS(b.s)), centreline: simplify(ch, 0.3).map(([x, z]) => [r1(x), r1(z)] as Pt), side: sum >= 0 ? 1 : -1 };
-    }
-  }
+  // --- Pit lane (scripts/pitLane.ts): named or tagged in OSM, else recognised by its shape, else none.
+  const pit = manual.pitLane
+    ? { lane: { ...manual.pitLane, source: 'manual' as const }, length: lengthOf(manual.pitLane.centreline), crossing: null, rejected: [] }
+    : findPitLane(
+        road,
+        osm.filter((e) => e.type === 'way' && e.tags.highway && e.geometry).map((e) => ({ tags: e.tags, pts: local(e.geometry!) })),
+      );
+  const pitLane = pit.lane ?? undefined;
 
   const data: TracksideData = {
     id: c.id,
@@ -893,7 +824,6 @@ function build(c: CircuitData): { data: TracksideData; summary: Summary } {
     osm: xs.filter((x) => x.source === 'osm').length,
     rule: xs.filter((x) => x.source === 'rule').length,
   });
-  const pitLength = pitLane ? pitLane.centreline.reduce((a, q, k, ch) => (k ? a + Math.hypot(q[0] - ch[k - 1][0], q[1] - ch[k - 1][1]) : 0), 0) : 0;
   return {
     data,
     summary: {
@@ -904,7 +834,9 @@ function build(c: CircuitData): { data: TracksideData; summary: Summary } {
       barriers: count(data.barriers),
       stands: stands.length,
       cover: covered.map((v, k) => (coverRows[k] ? v / coverRows[k] : 0)),
-      pit: pitLane ? `${Math.round(pitLength)} m, s ${Math.round(pitLane.entryS)} → ${Math.round(pitLane.exitS)}` : '-',
+      pit: pitLane
+        ? `${pitLane.source} ${Math.round(pit.length)} m, s ${Math.round(pitLane.entryS)} → ${Math.round(pitLane.exitS)}${pit.crossing ? `, CROSSES THE TRACK at s ${Math.round(pit.crossing.s)}, ${pit.crossing.along} m along the lane` : ''}`
+        : `- (${pit.rejected.join('; ') || 'no candidate'})`,
       gz: 0,
     },
   };
@@ -948,7 +880,7 @@ for (const c of CIRCUITS) {
   rows.push(summary);
   const src = (r: Record<TracksideSource, number>) => `${r.manual}/${r.osm}/${r.rule}`;
   console.log(
-    `${c.id.padEnd(8)} ${c.name.slice(0, 22).padEnd(22)} ${summary.style.padEnd(7)} zones m/o/r ${src(summary.zones).padEnd(12)} barriers m/o/r ${src(summary.barriers).padEnd(10)} stands ${String(summary.stands).padEnd(3)} OSM ${summary.cover.map((v) => (v * 100).toFixed(0).padStart(3)).join(' /')} %  pit ${summary.pit.padEnd(24)} ${(summary.gz / 1024).toFixed(1)} KB gz  (${((Date.now() - t0) / 1000).toFixed(1)} s)`,
+    `${c.id.padEnd(8)} ${c.name.slice(0, 22).padEnd(22)} ${summary.style.padEnd(7)} zones m/o/r ${src(summary.zones).padEnd(12)} barriers m/o/r ${src(summary.barriers).padEnd(10)} stands ${String(summary.stands).padEnd(3)} OSM ${summary.cover.map((v) => (v * 100).toFixed(0).padStart(3)).join(' /')} %  ${(summary.gz / 1024).toFixed(1)} KB gz  (${((Date.now() - t0) / 1000).toFixed(1)} s)  pit ${summary.pit}`,
   );
 }
 writeIndex();
