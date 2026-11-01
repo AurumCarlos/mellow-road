@@ -137,6 +137,7 @@ export class SettingsPanel {
     this.range('assist', 'Driving aid', 0, 1, 0.05, pct);
     this.check('abs', 'ABS');
     this.check('autoGear', 'Automatic gearbox');
+    this.check('padRumble', 'Gamepad vibration');
     this.select('racingLine', 'Racing line (circuits)', [
       ['off', 'Off'],
       ['corners', 'Corners only'],

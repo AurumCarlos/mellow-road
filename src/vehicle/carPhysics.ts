@@ -32,6 +32,8 @@ export interface WheelInfo {
   slipRatio: number;
   /** 0 = gripping, > 0 past the friction peak (sliding, spinning, locked). */
   slide: number;
+  /** Share of the tyre's grip in use: combined slip over its peak (1 = at the limit, > 1 sliding). */
+  usage: number;
   locked: boolean;
   /** Wheel angular velocity (rad/s). */
   omega: number;
@@ -46,6 +48,8 @@ const RHO = 1.225;
 /** Minimum speed used as slip denominator (avoids the singularity at rest). */
 const SLIP_V_MIN = 3;
 const RPM_PER_RADS = 60 / (2 * Math.PI);
+/** Radial stiffness of a tyre (N/m): 200–300 kN/m for racing and road tyres alike. */
+const TYRE_RATE = 2.5e5;
 
 /**
  * Planar 4-wheel vehicle model with spinning wheels and a sprung body.
@@ -54,7 +58,9 @@ const RPM_PER_RADS = 60 / (2 * Math.PI);
  * (positive = turning left). Each step:
  *  1. wheel loads = static share + suspension spring/damper/anti-roll-bar
  *     forces (the body heaves, pitches and rolls, so load transfer builds up
- *     over time instead of instantly);
+ *     over time instead of instantly); bumps under a wheel (kerbs) push it
+ *     up through the tyre's own spring, and a wheel whose load falls to
+ *     zero is off the ground;
  *  2. slip angles are low-pass filtered by the tyre relaxation length;
  *  3. wheel spin: each axle's wheel speeds are advanced with an implicit
  *     (linearised backward Euler) step, including engine/drive torque, the
@@ -97,6 +103,19 @@ export class CarPhysics {
   readonly grip = [1, 1, 1, 1];
   readonly drag = [0, 0, 0, 0];
   /**
+   * Relief of the ground under each wheel (m, up) over the plane the car
+   * stands on: kerbs. Set each step; 0 on a smooth road.
+   */
+  readonly relief = [0, 0, 0, 0];
+  /**
+   * How far each wheel has been pushed up by the relief (m): it follows it
+   * through the tyre, a spring in series with the suspension, so the tyre
+   * soaks up the sharpest edges (and a wheel launched off a hump comes back
+   * down at the pace of its spring and damper).
+   */
+  readonly wheelRise = [0, 0, 0, 0];
+  private riseV = [0, 0, 0, 0];
+  /**
    * The car's tyres (temperature, wear, compound), owned by the car and
    * handed to the physics: their grip scales each wheel's friction, and each
    * step heats and wears them. Null: tyres that never change (grip 1).
@@ -137,7 +156,7 @@ export class CarPhysics {
     const m = p.mass;
     this.wx = [a, a, -b, -b];
     this.wy = [t, -t, t, -t];
-    this.wheels = this.wx.map(() => ({ fz: 0, slipAngle: 0, slipRatio: 0, slide: 0, locked: false, omega: 0, wx: 0, wz: 0, spin: 0 }));
+    this.wheels = this.wx.map(() => ({ fz: 0, slipAngle: 0, slipRatio: 0, slide: 0, usage: 0, locked: false, omega: 0, wx: 0, wz: 0, spin: 0 }));
     this.axleShare = p.drive === 'rwd' ? [0, 1] : p.drive === 'fwd' ? [1, 0] : [0.4, 0.6];
     this.gearbox = new Gearbox(p);
     this.rpm = p.engine.idleRpm;
@@ -301,6 +320,7 @@ export class CarPhysics {
     this.steer = approach(this.steer, target, p.steerRate * dt);
 
     // --- Wheel loads from the suspension -------------------------------------
+    this.followRelief(dt);
     const dF = this.suspensionForces();
     for (let k = 0; k < 4; k++) this.load[k] = Math.max(0, this.staticFz[k] + dF[k]);
 
@@ -398,6 +418,7 @@ export class CarPhysics {
       w.slipRatio = kappa;
       w.locked = w.omega === 0 && Math.abs(vl) > 0.5;
       w.slide = clamp((f.rho - 1) * Math.min(1, v / 4), 0, 2);
+      w.usage = f.rho;
       w.wx = this.x + sh * this.wx[k] + ch * this.wy[k];
       w.wz = this.z + ch * this.wx[k] - sh * this.wy[k];
       w.spin += w.omega * dt;
@@ -474,15 +495,32 @@ export class CarPhysics {
     this.integrateBody(dt, dF, 0.5 * RHO * v * v * p.liftArea, v);
   }
 
+  /**
+   * Moves each wheel towards the relief under it. The tyre (stiffness kt)
+   * and the corner's spring and damper (ks, kd) share the push of the
+   * ground: kt·(relief − z) = ks·z + kd·ż, solved implicitly (stable at any
+   * step). Its time constant kd / (kt + ks), ~10 ms, is the wheel's: what
+   * passes faster is absorbed by the tyre. On a smooth road z stays 0.
+   */
+  private followRelief(dt: number): void {
+    for (let k = 0; k < 4; k++) {
+      const z = this.wheelRise[k];
+      const kd = this.kd[k];
+      const next = (TYRE_RATE * this.relief[k] + (kd / dt) * z) / (TYRE_RATE + this.ks[k] + kd / dt);
+      this.riseV[k] = (next - z) / dt;
+      this.wheelRise[k] = next;
+    }
+  }
+
   /** Spring + damper + anti-roll bar force at each corner (relative to static load). */
   private suspensionForces(): number[] {
     const f = [0, 0, 0, 0];
     const comp = [0, 0, 0, 0];
     for (let k = 0; k < 4; k++) {
       // Compression: heave up extends, nose-down pitch compresses the front,
-      // leaning right compresses the right side (y < 0).
-      comp[k] = -this.heave + this.wx[k] * this.pitch - this.wy[k] * this.roll;
-      const rate = -this.heaveV + this.wx[k] * this.pitchV - this.wy[k] * this.rollV;
+      // leaning right compresses the right side (y < 0), a wheel pushed up compresses its corner.
+      comp[k] = -this.heave + this.wx[k] * this.pitch - this.wy[k] * this.roll + this.wheelRise[k];
+      const rate = -this.heaveV + this.wx[k] * this.pitchV - this.wy[k] * this.rollV + this.riseV[k];
       f[k] = this.ks[k] * comp[k] + this.kd[k] * rate;
     }
     for (let axle = 0; axle < 2; axle++) {
@@ -569,6 +607,9 @@ export class CarPhysics {
     this.heaveV = this.pitchV = this.rollV = 0;
     this.alpha.fill(0);
     this.absGain.fill(1);
+    this.relief.fill(0);
+    this.wheelRise.fill(0);
+    this.riseV.fill(0);
     this.prevBeta = 0;
     this.tcGain = 1;
     for (const w of this.wheels) w.omega = speed / this.p.wheelRadius;

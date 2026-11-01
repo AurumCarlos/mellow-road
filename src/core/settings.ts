@@ -23,6 +23,8 @@ export interface Settings {
   /** Master volume 0..1. */
   volume: number;
   music: boolean;
+  /** The gamepad vibrates on kerbs, loose ground, locked wheels and impacts. */
+  padRumble: boolean;
   quality: Quality;
   view: CamView;
   /** Near-miss and distance counters. */
@@ -55,6 +57,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoGear: true,
   volume: 0.7,
   music: true,
+  padRumble: true,
   quality: 'medium',
   view: 'chase',
   showStats: false,

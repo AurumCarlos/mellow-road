@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { hash1 } from '../core/rng';
 import { GeomBuilder } from './geom';
-import { DS, KERB_DY, SHOULDER_DY, type RoadPath } from './road';
+import { isHump, KERB_WIDTH, kerbCuts, type KerbType } from './kerbs';
+import { DS, SHOULDER_DY, type RoadPath } from './road';
 
 /** Samples per road chunk (100 m). */
 export const CHUNK_SAMPLES = 50;
@@ -18,6 +19,7 @@ const RED = 0xc8392f;
 const RUNOFF = 0x6a6c6e;
 const DARK = 0x1c1c1e;
 const STONE = 0xb2aa9a;
+const YELLOW = 0xe8c21e;
 
 function buildProfile(road: RoadPath): Strip[] {
   const p = road.params;
@@ -58,16 +60,40 @@ function buildProfile(road: RoadPath): Strip[] {
     add(W - 0.5, W - 0.25, () => WHITE);
     add(W - 0.25, W, asphalt);
   }
-  if (p.kerbs) {
-    // Circuits only paint kerbs through corners; the straights keep a plain run-off strip.
-    const kerb = (i: number) => (!road.isCorner(i) ? RUNOFF : ((i >> 1) & 1) === 0 ? RED : WHITE);
-    add(W, W + 1.2, kerb, KERB_DY);
-    add(-W - 1.2, -W, kerb, KERB_DY);
-    edge += 1.2;
-  }
+  // The kerb bands are drawn apart (kerbQuads): their profile changes along the track.
+  if (p.kerbs) edge += KERB_WIDTH;
   add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, SHOULDER_DY);
   add(-edge - p.shoulder, -edge, shoulder, SHOULDER_DY);
   return strips;
+}
+
+/**
+ * The kerb band on one side between samples i and i + 1: one quad per piece
+ * of the profile (the breakpoints of both samples' kerbs), each corner at
+ * the height road.kerbDy gives the wheels there. Red and white blocks, the
+ * sausage's hump yellow, the straights' plain strip grey.
+ */
+function kerbQuads(
+  g: GeomBuilder,
+  road: RoadPath,
+  i: number,
+  side: 1 | -1,
+  pt: (i: number, u: number, dy: number) => number[],
+): void {
+  const W = road.params.width / 2;
+  const a = road.kerbAt(i, side);
+  const b = road.kerbAt(i + 1, side);
+  const cuts = kerbCuts(a, b);
+  const stripe = ((i >> 1) & 1) === 0 ? RED : WHITE;
+  const color = (t: KerbType | null, into: number) => (!t ? RUNOFF : isHump(t, into) ? YELLOW : stripe);
+  for (let k = 0; k + 1 < cuts.length; k++) {
+    // Signed u, smaller first: the quad faces up on both sides.
+    const [n0, n1] = side > 0 ? [cuts[k], cuts[k + 1]] : [cuts[k + 1], cuts[k]];
+    const u0 = side * (W + n0);
+    const u1 = side * (W + n1);
+    const dy = (j: number, u: number) => road.kerbDy(j * DS, u);
+    g.quad(pt(i, u0, dy(i, u0)), pt(i, u1, dy(i, u1)), pt(i + 1, u0, dy(i + 1, u0)), pt(i + 1, u1, dy(i + 1, u1)), color(a, (cuts[k] + cuts[k + 1]) / 2));
+  }
 }
 
 export interface RoadChunk {
@@ -164,6 +190,10 @@ export function buildRoadChunk(
   for (let i = i0; i < i1; i++) {
     for (const s of strips) {
       g.quad(pt(i, s.u0, s.dy), pt(i, s.u1, s.dy), pt(i + 1, s.u0, s.dy), pt(i + 1, s.u1, s.dy), s.color(i));
+    }
+    if (p.kerbs) {
+      kerbQuads(g, road, i, 1, pt);
+      kerbQuads(g, road, i, -1, pt);
     }
     // Skirts hide the seam between road and terrain.
     const skirt = 0x4a4a46;

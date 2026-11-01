@@ -1,11 +1,15 @@
 import { EngineFx, type EngineFxFrame, type EngineShape, type SoundEventCounts } from './engineFx';
 import { LoopVoices, seamBuffer } from './engineLoops';
 import { clamp } from './math';
+import { RollingFx } from './rollingFx';
+import type { RollingFrame, RollingLevels } from './rollingLevels';
 
 /** The driven car's state for a frame, plus what the rest of the mix needs. */
 export interface AudioFrame extends EngineFxFrame {
   speed: number;
   slide: number;
+  /** What is under the car's wheels (kerbs, gravel…), for its rolling sounds. */
+  roll: RollingFrame;
   /** Recorded engine bank to play (a key of ENGINE_BANKS); the synth is used without one. */
   bank: string;
   active: boolean;
@@ -160,8 +164,10 @@ const CHORDS = [
  * on upshifts with a dip of the engine while the drive is cut, a throttle
  * blip on downshifts, salvos of exhaust pops after a high-rev lift-off, and
  * a square-wave chop of the engine bus on the rev limiter. Their strength
- * comes from the mode's EngineSound. The driven car's engine bus and
- * one-shots meet in its own output node (`carOut`), the place where a
+ * comes from the mode's EngineSound. Its RollingFx adds what the wheels
+ * roll on: kerb rumble, gravel, grass, sand, the plank, locked wheels and
+ * the groan at the limit. The driven car's engine bus, one-shots and
+ * rolling sounds meet in its own output node (`carOut`), the place where a
  * spatialiser per car will go when other cars are heard.
  */
 export class AudioEngine {
@@ -198,6 +204,8 @@ export class AudioEngine {
   private chopDepth!: GainNode;
   /** Gearbox and exhaust sounds of the driven car. */
   private car = new EngineFx();
+  /** Rolling sounds of the driven car. */
+  private wheels = new RollingFx();
   /** What the recorded engine plays for the last frame (for debugging). */
   private loopInfo: { rpm: number; file: string; rate: number } | null = null;
 
@@ -251,6 +259,7 @@ export class AudioEngine {
     this.carOut = ctx.createGain();
     this.carOut.connect(this.master);
     this.car.connect(ctx, this.white, this.carOut);
+    this.wheels.connect(ctx, this.white, this.noise, this.carOut);
     this.engBus = ctx.createGain();
     this.engBus.connect(this.carOut);
     // Rev limiter: a square LFO added to the bus gain, silent until it gets a depth.
@@ -396,6 +405,11 @@ export class AudioEngine {
     this.car.resetCounts();
   }
 
+  /** Rolling sound levels of the driven car's last frame (computed with the sound off too). */
+  get rolling(): Readonly<RollingLevels> {
+    return this.wheels.last;
+  }
+
   /** Engine rpm of the last frame, the loudest loop of its bank and that loop's playback rate. */
   get engineLoop(): { rpm: number; file: string; rate: number } | null {
     return this.loopInfo;
@@ -406,6 +420,8 @@ export class AudioEngine {
     // Events are detected even before the context exists, so the counters stay meaningful.
     const audible = ctx !== null && f.active && this.volume > 0 && ctx.state === 'running';
     const shape = f.active ? this.car.update(dt, f, audible) : this.car.idle(f.throttle);
+    if (f.active) this.wheels.update(f.roll, audible);
+    else this.wheels.idle();
     const top = ENGINE_BANKS[f.bank] ? dominantLoop(ENGINE_BANKS[f.bank], f.rpm, f.sound.cylinders, CROSSFADE_WIDTH[f.bank]) : null;
     this.loopInfo = top && { rpm: Math.round(f.rpm), file: top.file, rate: +top.rate.toFixed(3) };
     if (!ctx) return;

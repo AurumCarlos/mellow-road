@@ -10,6 +10,8 @@ You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suz
 
 TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised (from a six-second noise that loops without a seam). The F1 bank is five loops cut from two trackside recordings of racing engines, a V6 formula car low in the rev range and a 2012 Formula 1 V8 high up; `scripts/build-engine-loops.cjs` rebuilds them (it tracks the firing frequency through each stretch, resamples it to a steady pitch, cuts whole engine cycles and evens out the level cycle by cycle), and the loudest loop never plays below 0.8× or above 1.25× its recorded speed. Two F1 loops pitched to the same note beat against each other, so they crossfade over a narrow band only, and no gearshift sweeps through a crossfade: the top loop alone covers the upshifts (12 300 down to ~10 400 rpm), the one below it the downshifts under braking (8 800 to 9 900 rpm). At a steady rpm no loop is heard repeating (`src/core/engineLoops.ts`): each recording is re-seamed once decoded (decoder padding trimmed, tail blended over head in whole engine cycles, loudness evened out cycle by cycle), then played as three copies at offsets where they sound least alike, hopping from one to another at irregular moments where they match, with a crossfade normalised by how well they match. So is the rhythm of the drivetrain, in WebAudio: a crack and a dip of the engine on each upshift, a throttle blip on downshifts, pops and crackles when you lift off at high revs, and the chop of the rev limiter. Each mode sets their strength and how much load the note loses while an upshift cuts the drive: none on the F1 (a seamless gearbox, a slight dip under a brief low "tac"), a lift on the road and drift cars; loud pops on the drift car, soft on the road car.
 
+What the wheels roll on is heard too, synthesised from the same noise buffers (nothing to download): the **kerbs** rumble at the rate their ridges pass under the tyres (speed ÷ ridge pitch: 92 Hz on a standard kerb at 100 km/h, 185 Hz at 200), left and right apart, as loud as the number of wheels on them; **gravel** crunches, **grass** rustles, **sand** hisses, on the side of the wheels in it; the floor's **plank** scrapes when an F1 sinks into gravel or sand or bottoms out; a **locked wheel** howls, lower and harsher than the squeal; and the tyres **groan** softly near the limit of grip, the squeal staying for real slides. Each car has its own `RollingFx` (`src/core/rollingFx.ts`), fed what is under its wheels and playing into that car's output, next to its `EngineFx`; which wheel is on what, the lock-ups and the levels come from a pure function (`src/core/rollingLevels.ts`), tested without WebAudio. The **gamepad vibrates** with the player's car (`src/core/padRumble.ts`, dual rumble where the browser and pad allow it): the light motor pulses at the kerb's rhythm folded down into 7–14 Hz (it keeps getting faster with speed within an octave), loose ground and the plank shake both motors, locked wheels judder the heavy one, and a wall impact jolts it as hard as the thud is loud.
+
 ## Commands
 
 ```bash
@@ -17,7 +19,7 @@ npm install
 npm run dev      # runs the game at http://localhost:5173
 npm run build    # type-checks, then builds dist/
 npm run preview  # serves the build
-npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road, engine sound events)
+npm test         # tests of the pure functions (tyres, vehicle, IDM, SAT, impulses, road, kerbs, engine and rolling sound events)
 npm run lint
 ```
 
@@ -42,13 +44,15 @@ With the automatic gearbox, holding the brake at a standstill selects reverse, a
 
 Sound starts on the first click, key press or gamepad button. Some browsers require a click or a key press to allow sound.
 
+The gamepad vibrates on kerbs, loose ground, locked wheels and impacts (setting "Gamepad vibration", on by default). Browsers without the Gamepad haptics API (or pads without motors) simply don't vibrate.
+
 ## Minimap
 
 In the top right, a small map aligned with the direction of travel shows the road about 40 m behind and 150 to 450 m ahead depending on speed. It fades out towards its edges. The line ahead of the car is tinted by how much braking is needed to reach each point at its cornering speed (grip limit, aero included): white if it's fine, amber if you need to brake, red if you need to brake hard. It hides with the rest of the HUD (H or Back) or from the settings.
 
 ## Settings (Esc)
 
-Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator, ghost of the best lap.
+Road seed, time (slow cycle or fixed hour), fog, weather (clear, mist, light rain), traffic density, driving aid, ABS, automatic gearbox, gamepad vibration, racing line on circuits (off, corners only, full), camera, volume, ambient music, graphics quality, near-miss and distance counters, drift score, minimap, tyre indicator, ghost of the best lap.
 
 Settings are saved in `localStorage`. If storage is unavailable (private browsing, blocked storage), the game works normally and the panel says so.
 
@@ -70,6 +74,7 @@ The simulation runs at a fixed 120 Hz step (two 240 Hz sub-steps for the player'
 5. **Engine and gearbox** (`src/vehicle/gearbox.ts`): torque by rpm, rpm computed from the driven wheels (it shoots up when they spin), a clutch that slips at take-off, a cut during shifts, engine braking, kick-down. A minimum delay after each automatic shift keeps the gearbox from hunting during wheelspin: no downshift for 0.9 s after an upshift, and no upshift for 0.9 s after a downshift. A shift in the same direction as the last one is never held back: upshifts chain, so the F1 car does not sit on the rev limiter in its short low gears, and downshifts chain under braking as long as the lower gear stays under the redline, so a stop from 300 to 90 km/h takes seven downshifts in 1.4 s with the engine above 8 800 rpm instead of sagging towards idle. Reverse is chosen from the car's actual speed, not the wheels', so that locked wheels don't engage it.
 6. **Aero**: drag ½ρ·Cd·A·v², rolling resistance, road slope.
    **Ground contact**: each wheel reads the ground height beneath it. On the road, that's the road's slope and camber; off the road, it's the exact facets of the displayed terrain mesh, not the smoothed surface used to compute the hills. The chassis and wheels take the tilt of the plane through the four contact points, and that plane's slope feeds gravity in the physics. Each wheel moves up or down to touch its own point, and the body adds its roll, pitch and suspension heave on top. The tilt is smoothed over about 80 ms so it doesn't jump at facet edges.
+   **Kerbs** are not part of that plane: their relief pushes each wheel up through its tyre, a 250 kN/m spring in series with the corner's spring and damper (solved implicitly; its ~10 ms time constant is the wheel's), so it compresses that corner and loads that tyre. A wheel whose load falls to zero is off the ground: a sausage kerb launches one. The ridges reach the suspension only as fast as the 240 Hz steps can follow them: averaged over a 20 cm contact patch, and faded out between 30 and 60 Hz (from 32 to 65 km/h on a standard kerb); beyond, the buzz is the sound's and the gamepad's.
 7. **Steering**: the steering angle decreases with speed (proportional to 1/(1+(v/v_ref)²)) to calm steering into the corner. Counter-steer, on the other hand, can go up to the angle of the path as soon as the car really slides, as a driver catching a slide would. Keyboard inputs ramp up gradually and return to centre faster.
 
 Each mode's parameters are in `src/modes/{highway,f1,drift}.ts`.
@@ -161,8 +166,18 @@ The menu offers "Endless road" or a circuit: the 24 on the F1 calendar, then 16 
 - **Layout** (`src/world/circuit.ts`): a centripetal Catmull-Rom spline is passed through the surveyed points, then smoothed (Gaussian, σ = 5 m) to remove the survey's corners. It is finally resampled every 2 m. The length is adjusted to an integer number of samples, i.e. less than 0.1 % scale difference. The resulting lengths are within 1.5 % of the official lengths, except Indianapolis (3 % shorter) and Estoril (4.5 % shorter), whose surveys are shorter.
 - **Loop**: a circuit's road is one lap repeated forever. The arc length keeps increasing lap after lap and the heading stays continuous across the line, so physics, camera and projection work with no special case. The whole track is built on load, which lets you see the other side of the circuit; only the terrain is loaded around the car.
 - **Crossings**: where the layout crosses itself (Suzuka's figure eight), the second branch rises onto an 8 m bridge with 220 m ramps. The terrain stays at the level of the lower branch, and pillars hold up the bridge.
-- **Dressing**: kerbs only in corners, a chequered start line, a gantry, a grandstand and pits along the main straight. Street circuits (Monaco, Singapore, Baku, Jeddah, Las Vegas) are narrower and lined with barriers. Night races are lit, and the scenery is desert in Bahrain, Qatar, Abu Dhabi, Jeddah and Las Vegas.
+- **Dressing**: kerbs in corners (see below), a chequered start line, a gantry, a grandstand and pits along the main straight. Street circuits (Monaco, Singapore, Baku, Jeddah, Las Vegas) are narrower and lined with barriers. Night races are lit, and the scenery is desert in Bahrain, Qatar, Abu Dhabi, Jeddah and Las Vegas.
   - **Brake marker boards** (`src/world/brakeBoards.ts`): white panels with 3, 2 and 1 slanted black bars stand 150, 100 and 50 m before the turn-in point of every heavy braking zone (where the F1's target speed drops by more than 60 km/h: at Monza T1, Roggia, both Lesmos, Ascari and Parabolica), on the outside of the corner ahead. They are placed from the F1's speed profile whatever car is driven, so they never move. Where corners come too close together (chicanes), only the boards past the exit of the previous corner are kept, and none stands on another part of the track. The panel's inner edge is 1 m past the outer edge of the shoulder (`road.halfWidth + 1` from the centreline: half the track, the kerb and the 7 m shoulder, about 9 m from the edge of the tarmac); on street circuits it stands just behind the barrier, its inner edge flush with the barrier's face. The boards are merged into the trackside mesh (no extra draw call). Placements (`s` along the lap, side) are plain data in `src/world/trackside.ts`, apart from the geometry, for the rest of the trackside dressing to reuse.
+- **Kerbs** (`src/world/kerbs.ts`, pure): one decision, `RoadPath.kerbAt(i, side)`, says which kerb lines each 2 m sample on each side, and both the road mesh and the wheels read it; `RoadPath.kerbDy(s, u)` is the height the mesh draws and the wheels feel (`surfaceDy(s, u)` adds the shoulders). The band is 1.2 m wide beside the asphalt. Through corners (curvature tighter than 260 m radius, 45 m on street circuits, 24 m either side), the rules lay a **standard** kerb at the inside and a **flat** painted one at the outside, the nearest apex deciding in a chicane; along the straights the band is a flat strip of tarmac run-off (grip 0.92). Four types, each a profile across the band (`u` from the asphalt edge) and along it:
+
+  | Type | Profile | Ridges | Rumble |
+  |---|---|---|---|
+  | Flat | 1 cm, painted, 1 m blocks | none | joints every 1 m, soft |
+  | Standard | ramps up over 30 cm to a 3 cm body, back down over the outer 30 cm | 2 cm sawtooth every 30 cm (5 cm at the crest) | speed ÷ 0.3 m |
+  | High | the same at 5 cm | 3 cm every 50 cm | speed ÷ 0.5 m |
+  | Sausage | flat, with a 12 cm rounded hump on its outer half (yellow) | none | 1 m segments |
+
+  The 30 cm pitch is what onboard footage sounds like: a 150–250 Hz buzz at 160–270 km/h. Grip 0.95 on every kerb in the dry; wet paint holds 0.6 of the rain's grip on top. The mesh draws each kerb's mean profile in pieces between its breakpoints, red and white blocks, and where a kerb starts or ends the wheels follow the very triangles of the mesh. No rule ever lays a high kerb or a sausage: only kerbs laid by hand in the trackside data (`kerbs`, see below) do, over the rules. An F1 crosses a standard kerb at 100, 200 and 300 km/h with all four wheels on the ground (tested), and a sausage at 100 km/h throws a wheel in the air.
 - **Timer**: lap and sector times, live delta and ghost (see [Timer](#timer) below).
 
 - **Real elevation and landscape** (`src/world/circuitElevation.ts`): altitudes come from a digital elevation model (EU-DEM 25 m in Europe, SRTM 30 m elsewhere), queried through the [OpenTopoData](https://www.opentopodata.org/) API. There is a point every 20 m along the track and a 150 m grid extending 1.2 km around the circuit.
@@ -208,7 +223,7 @@ Pure logic with no three.js or DOM (`src/world/lapTimer.ts`, `sectors.ts`, `ghos
 
 What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in track coordinates: `s` along the lap, `u` from the centreline on each side. Types and lookups (`surfaceAt`, `barriersNear`, `loadTrackside`) are in `src/world/tracksideData.ts`, with no three.js or DOM so a game server can share them. The full details are in the header of `scripts/build-trackside.ts`.
 
-- **In game**: the ground surfaces, the barriers and the grandstands (the pit lane is not used yet). The menu starts downloading a circuit's data as soon as it is picked; `World` exposes it as `world.trackside` (null on the endless road, and until it arrives: the game then plays as before and switches over when it lands). Beyond the kerbs, `Player.surface(s, u)` takes the zone under each wheel, else the circuit's natural ground (grass, or sand on the desert circuits; street circuits keep their pavements). The track and kerbs are unchanged, and the rain still scales the grip.
+- **In game**: the ground surfaces, the barriers, the grandstands and kerbs laid by hand (the pit lane is not used yet). The menu starts downloading a circuit's data as soon as it is picked; `World` exposes it as `world.trackside` (null on the endless road, and until it arrives: the game then plays as before and switches over when it lands). Beyond the kerbs, `Player.surface(s, u)` takes the zone under each wheel, else the circuit's natural ground (grass, or sand on the desert circuits; street circuits keep their pavements). The track and kerbs are the road's own (see Kerbs above), and the rain still scales the grip.
 
   | Surface | Grip | Rolling drag | Wheels sink |
   |---|---|---|---|
@@ -236,6 +251,7 @@ What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in t
 - **Sources**, by priority: manual corrections > OpenStreetMap (© OpenStreetMap contributors, ODbL) > default rules. The rules depend on the circuit's style (classic, modern or street): gravel or painted run-off outside the fast corners, a tarmac run-off at the end of the heavy braking zones, grass (sand in the desert) elsewhere. No data comes from Google, Bing or Esri imagery.
 - **Regenerate**: `node scripts/fetch-trackside-osm.cjs` downloads what is missing into `scripts/trackside/osm/` (versioned, so the build runs offline; delete a file to fetch it again), then `npx vite-node scripts/build-trackside.ts [ids…]` projects everything onto the game's own centreline and writes `src/world/tracksides/<id>.ts`. Regenerate whenever a circuit's centreline changes (a test checks the lap length).
 - **Manual corrections**: `scripts/trackside/manual/<id>.json`, never overwritten (template: `_example.json`). Zones (`surface: "none"` clears one), barriers, stands, removals of OSM or rule items over an `s` range, the pit lane, the style.
+- **Kerbs laid by hand** (`kerbs`, optional, packed `[s0, s1, side, type]`): a type (`flat`, `standard`, `high`, `sausage`) over a stretch of one side, replacing the rules there; when it arrives, `World` hands them to the road and rebuilds its mesh. No circuit has any yet: the build script does not read them from the manual files so far.
 - **Size**: one chunk per circuit, downloaded when it is chosen: 0.9 to 32.7 KB gzipped (Silverstone is the largest).
 - **Coverage**: OSM is rich at Monza, Spa and Silverstone (38 to 52 % of the first 10 m past the kerbs) but has little next to the kerbs on most modern circuits (Bahrain, Abu Dhabi, Austin, Shanghai, Lusail…: their run-offs are not mapped), on the street circuits, and at Albert Park, Magny-Cours, Mugello, Estoril, Jacarepaguá, Buenos Aires and Watkins Glen. The rules fill the gaps.
 
@@ -243,12 +259,13 @@ What lines each circuit (ground surfaces, barriers, grandstands, pit lane), in t
 
 ```
 src/
-  core/      fixed-step loop, input (keyboard, gamepad, touch), WebAudio audio, engine loop playback (seams, copies), per-car engine sound events (gearshifts, pops, limiter), RNG/noise, maths, settings, race rules
+  core/      fixed-step loop, input (keyboard, gamepad, touch, rumble), WebAudio audio, engine loop playback (seams, copies), per-car engine sound events (gearshifts, pops, limiter) and rolling sounds (kerbs, loose ground, plank, lock-ups), RNG/noise, maths, settings, race rules
   world/     road, chunk meshes, terrain, tiles and scenery, sky, rain, streaming
   vehicle/   tyres, gearbox, physics, player car, low-poly models, camera, skid marks and smoke
   traffic/   IDM, SAT, impulses, traffic system
   modes/     one config per mode (road, car and its sound, traffic, camera)
   world/circuit*.ts   real circuits: data, lap building, dressing
+  world/kerbs.ts   kerb types and profiles (pure)
   world/trackside*.ts   what lines the circuits: data (on demand), lookups, ground surfaces
   world/barriers.ts, barrierMesh.ts, standMesh.ts   barriers and grandstands: collision layout (pure), meshes
   world/lapTimer.ts, sectors.ts, ghost.ts, lapTiming.ts   timer: laps, sectors, delta, ghost recording (pure)
@@ -268,4 +285,4 @@ At medium quality, measured in the development browser:
 
 Low quality reduces view distance and tree density, and turns off shadows.
 
-For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count, and `soundEvents`: the upshifts, downshifts, high-rev lift-offs (`overrun`) and rev-limiter hits detected since the drive started, plus the exhaust pops actually played (none when the sound is muted). `engineLoop` gives the engine rpm, the loudest recorded loop and its playback rate (1 = as recorded).
+For debugging, `window.__game.debug()` returns fps, speed, position on the road, draw calls and geometry count, and `soundEvents`: the upshifts, downshifts, high-rev lift-offs (`overrun`) and rev-limiter hits detected since the drive started, plus the exhaust pops actually played (none when the sound is muted). `engineLoop` gives the engine rpm, the loudest recorded loop and its playback rate (1 = as recorded). `rolling` gives the rolling sound levels of the last frame: kerb rumble on the left and right and its frequency (`kerbHz`), gravel, grass, sand and where they are heard (`loosePan`), plank, lock and scrub (computed with the sound muted too).

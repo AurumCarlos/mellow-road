@@ -1,4 +1,5 @@
 import { isDesert } from './circuit';
+import { KERB_TYPES, type KerbZone } from './kerbs';
 import type { TracksideSpot } from './trackside';
 import { TRACKSIDE } from './tracksides/index';
 
@@ -85,6 +86,12 @@ export interface TracksideData {
   barriers: Barrier[];
   stands: Footprint[];
   pitLane?: PitLane;
+  /**
+   * Kerbs laid by hand over the default rules (standard at the inside of
+   * corners, flat painted at the outside): other types, sausages. Manual
+   * corrections only, sorted by s0; absent where there are none.
+   */
+  kerbs?: KerbZone[];
 }
 
 // Packed form, as written in the generated files: tuples, with indices into these lists.
@@ -104,6 +111,8 @@ export interface PackedTrackside {
   stands: number[][];
   /** source: absent in the files written before it existed, which all came from OSM names. */
   pitLane?: { entryS: number; exitS: number; side: Side; boxS?: [number, number]; source?: PitLaneSource; centreline: number[] };
+  /** [s0, s1, side, type (index in KERB_TYPES)]; absent when none. */
+  kerbs?: number[][];
 }
 
 const side = (v: number): Side => (v < 0 ? -1 : 1);
@@ -123,6 +132,7 @@ export function unpackTrackside(p: PackedTrackside): TracksideData {
     for (let i = 0; i + 1 < centreline.length; i += 2) pts.push([centreline[i], centreline[i + 1]]);
     data.pitLane = { ...rest, source: rest.source ?? 'osm', centreline: pts };
   }
+  if (p.kerbs) data.kerbs = p.kerbs.map(([s0, s1, sd, k]) => ({ s0, s1, side: side(sd), type: KERB_TYPES[k] }));
   return data;
 }
 
@@ -136,6 +146,7 @@ export function packTrackside(d: TracksideData): PackedTrackside {
     stands: d.stands.map((f) => [f.height, SOURCES.indexOf(f.source), ...f.pts]),
   };
   if (d.pitLane) p.pitLane = { ...d.pitLane, centreline: d.pitLane.centreline.flat() };
+  if (d.kerbs?.length) p.kerbs = d.kerbs.map((k) => [k.s0, k.s1, k.side, KERB_TYPES.indexOf(k.type)]);
   return p;
 }
 

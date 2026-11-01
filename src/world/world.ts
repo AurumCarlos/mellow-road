@@ -101,11 +101,7 @@ export class World {
       this.group.add(hw.group);
     }
     if (this.road.loop) {
-      for (let c = 0; c < Math.ceil(this.road.loop.n / CHUNK_SAMPLES); c++) {
-        const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side));
-        this.chunks.set(c, chunk);
-        this.group.add(chunk.group);
-      }
+      this.buildLapChunks();
       // Brake boards are placed from the F1's speed profile, whatever car is driven.
       this.boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
       if (circuit) {
@@ -117,6 +113,20 @@ export class World {
         this.onLoad(loadedTrackside(circuit.id), loadTrackside(circuit.id), (data) => this.addTrackside(data));
       }
       if (!this.decor) this.buildDecor();
+    }
+  }
+
+  /** Circuits: (re)builds the road mesh of the whole lap. */
+  private buildLapChunks(): void {
+    for (const chunk of this.chunks.values()) {
+      this.group.remove(chunk.group);
+      chunk.dispose();
+    }
+    this.chunks.clear();
+    for (let c = 0; c < Math.ceil(this.road.loop!.n / CHUNK_SAMPLES); c++) {
+      const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side));
+      this.chunks.set(c, chunk);
+      this.group.add(chunk.group);
     }
   }
 
@@ -150,6 +160,11 @@ export class World {
    */
   private addTrackside(data: TracksideData): void {
     this.trackside = data;
+    if (data.kerbs?.length) {
+      // Kerbs laid by hand: the road mesh shows them, the wheels feel them.
+      this.road.setKerbZones(data.kerbs);
+      this.buildLapChunks();
+    }
     this.barriers = buildBarrierSet(this.road, data);
     this.buildTracksideGround();
     this.barrierMesh = buildBarrierMesh(this.road, this.terrain, this.barriers, { solid: this.sceneryMats.props, fence: this.roadMats.fence }, this.quality.shadows);
