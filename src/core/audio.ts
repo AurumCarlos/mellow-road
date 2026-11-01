@@ -1,4 +1,5 @@
 import { EngineFx, type EngineFxFrame, type EngineShape, type SoundEventCounts } from './engineFx';
+import { LoopVoices, seamBuffer } from './engineLoops';
 import { clamp } from './math';
 
 /** The driven car's state for a frame, plus what the rest of the mix needs. */
@@ -185,7 +186,7 @@ export class AudioEngine {
   private smpFilter!: BiquadFilterNode;
   private smpGain!: GainNode;
   private bank = '';
-  private layers: { src: AudioBufferSourceNode; gain: GainNode; loop: EngineLoop }[] = [];
+  private layers: { voices: LoopVoices; loop: EngineLoop }[] = [];
   private squeal: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
   /** Bright noise for the cracks and pops (the shared noise is too dark). */
   private white!: AudioBuffer;
@@ -228,14 +229,19 @@ export class AudioEngine {
     comp.ratio.value = 3;
     this.master.connect(comp).connect(ctx.destination);
 
-    // Noise buffer shared by wind, tyres, impacts.
-    const len = ctx.sampleRate * 2;
+    // Noise buffer shared by wind, tyres, impacts. Long enough that the wind
+    // does not repeat a recognisable pattern, and filtered twice round so its
+    // end runs straight into its start (no click once per turn).
+    const len = ctx.sampleRate * 6;
     this.noise = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = this.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
     let b = 0;
-    for (let i = 0; i < len; i++) {
-      b = 0.97 * b + 0.03 * (Math.random() * 2 - 1);
-      data[i] = b * 6;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < len; i++) {
+        b = 0.97 * b + 0.03 * data[i];
+        if (pass === 1) data[i] = b * 6;
+      }
     }
     this.white = ctx.createBuffer(1, ctx.sampleRate / 2, ctx.sampleRate);
     const w = this.white.getChannelData(0);
@@ -333,14 +339,18 @@ export class AudioEngine {
   }
 
   private async loadSamples(ctx: AudioContext): Promise<void> {
-    const files = new Set(Object.values(ENGINE_BANKS).flatMap((b) => b.map((l) => l.file)));
+    // Engine loops get a clean seam once decoded (see engineLoops.ts), whatever the decoder did at their ends.
+    const loopRpm = new Map(Object.values(ENGINE_BANKS).flatMap((b) => b.map((l) => [l.file, l.rpm] as const)));
+    const files = new Set(loopRpm.keys());
     files.add(SQUEAL_FILE);
     await Promise.all(
       [...files].map(async (file) => {
         try {
           const res = await fetch(`${import.meta.env.BASE_URL}sounds/${file}.mp3`);
           if (!res.ok) return;
-          this.samples.set(file, await ctx.decodeAudioData(await res.arrayBuffer()));
+          const raw = await ctx.decodeAudioData(await res.arrayBuffer());
+          const rpm = loopRpm.get(file);
+          this.samples.set(file, rpm ? seamBuffer(ctx, raw, rpm) : raw);
         } catch {
           // Missing or undecodable: that bank keeps the synth.
         }
@@ -360,23 +370,11 @@ export class AudioEngine {
 
   /** Starts the loops of a bank (stopping the previous one), or none. */
   private setBank(ctx: AudioContext, bank: string): void {
-    for (const l of this.layers) {
-      l.src.stop();
-      l.src.disconnect();
-      l.gain.disconnect();
-    }
+    for (const l of this.layers) l.voices.stop();
     this.layers = [];
     this.bank = bank;
     for (const loop of ENGINE_BANKS[bank] ?? []) {
-      const src = ctx.createBufferSource();
-      const buffer = this.samples.get(loop.file)!;
-      src.buffer = buffer;
-      src.loop = true;
-      const gain = ctx.createGain();
-      gain.gain.value = 0;
-      src.connect(gain).connect(this.smpFilter);
-      src.start(0, Math.random() * buffer.duration);
-      this.layers.push({ src, gain, loop });
+      this.layers.push({ voices: new LoopVoices(ctx, this.samples.get(loop.file)!, loop.rpm, this.smpFilter), loop });
     }
   }
 
@@ -435,10 +433,7 @@ export class AudioEngine {
     this.engGain.gain.setTargetAtTime(sampled ? 0 : on * (0.045 + th * 0.07), t, tc);
     if (sampled) {
       const mix = bankMix(this.layers.map((l) => l.loop), f.rpm, snd.cylinders, CROSSFADE_WIDTH[this.bank]);
-      for (let i = 0; i < this.layers.length; i++) {
-        this.layers[i].src.playbackRate.setTargetAtTime(mix[i].rate, t, 0.03);
-        this.layers[i].gain.gain.setTargetAtTime(mix[i].weight, t, 0.04);
-      }
+      for (let i = 0; i < this.layers.length; i++) this.layers[i].voices.update(dt, t, mix[i].rate, mix[i].weight);
       // Off throttle the engine is muffled and quieter; on load it opens up.
       this.smpFilter.frequency.setTargetAtTime(1200 + th * (5000 + 6000 * snd.brightness), t, tc);
       this.smpGain.gain.setTargetAtTime(on * levels.samples, t, ENGINE_SMOOTHING.load);
