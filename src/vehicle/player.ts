@@ -8,6 +8,7 @@ import { deepestContact, type BarrierContact, type BarrierSet } from '../world/b
 import { KERB_DRAG, KERB_GRIP, KERB_WIDTH, kerbPitch, kerbRumble, WET_PAINT, type KerbFeel } from '../world/kerbs';
 import { DS, type RoadPath, type RoadProjection } from '../world/road';
 import { TILE } from '../world/scenery';
+import { newPitWatch, type PitLaneLayout, type PitWatch } from '../world/pitLane';
 import { baseSurface, surfaceAt, type TracksideData } from '../world/tracksideData';
 import type { World } from '../world/world';
 import { CarPhysics, type Assists, type Controls } from './carPhysics';
@@ -54,6 +55,14 @@ export class Player {
   private sink = [0, 0, 0, 0];
   /** Height of the motorway slip road, overpass link or deck under each wheel, else null. */
   private paved: (number | null)[] = [null, null, null, null];
+  /** Height of the pit lane's surface under each wheel (beyond the kerbs), as drawn, else null. */
+  private onPit: (number | null)[] = [null, null, null, null];
+  /** The car's centre on the pit lane's surface (beyond the kerbs). */
+  inPitLane = false;
+  /** What the pit lane's rules remember of this car (lines, speed limit). */
+  readonly pit: PitWatch = newPitWatch();
+  /** The pit limiter is on: the throttle is held back at the lane's speed limit. */
+  limiter = false;
   /** What lines the circuit (surfaces), once loaded; null on the endless road. */
   private trackside: TracksideData | null = null;
   private groundPitch = 0;
@@ -72,7 +81,9 @@ export class Player {
   private cs: number[] = [];
   private contact: BarrierContact = { x: 0, z: 0, nx: 0, nz: 0, depth: 0 };
   /** Barrier gaps on the right (motorway slip roads), set from the world. */
-  railGapAt: ((s: number) => boolean) | null = null;
+  railGapAt: ((s: number, side: 1 | -1) => boolean) | null = null;
+  /** The circuit's pit lane, once its data is there. */
+  private pitLane: PitLaneLayout | null = null;
   /** Road profile of the current world (a circuit overrides the mode's own). */
   private rp: RoadParams;
   private tyreSet: TyreSet;
@@ -119,7 +130,7 @@ export class Player {
   place(world: World, s: number, u: number, speed: number): void {
     this.rp = world.road.params;
     const layout = world.highway?.layout;
-    this.railGapAt = layout ? (s: number) => layout.railGap(s) : null;
+    this.railGapAt = layout ? (s, side) => side < 0 && layout.railGap(s) : null;
     const p = world.road.toWorld(s, u);
     this.phys.reset(p.x, p.z, p.h, speed);
     this.phys.gearbox.gear = 1;
@@ -186,6 +197,16 @@ export class Player {
    * (the kerbs) gets slippery on top.
    */
   private surface(road: RoadPath, k: number, s: number, u: number, wet: number, onRamp: boolean): void {
+    if (this.onPit[k] !== null) {
+      // The pit lane: plain asphalt, wherever it lies over the shoulder or beyond.
+      this.phys.grip[k] = wet;
+      this.phys.drag[k] = 0;
+      this.sink[k] = 0;
+      const roll = this.roll[k];
+      roll.ground = 'asphalt';
+      roll.ridgePitch = roll.ridgeLevel = 0;
+      return;
+    }
     const p = this.rp;
     const a = Math.abs(u);
     const w2 = p.width / 2;
@@ -249,12 +270,17 @@ export class Player {
     const sh = Math.sin(pr.h);
     this.trackside = world.trackside;
     const hw = world.road.halfWidth;
+    const pit = world.pitLane;
+    this.pitLane = pit;
+    this.inPitLane = !!pit?.contains(ph.x, ph.z);
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
       const dx = w.wx - ph.x;
       const dz = w.wz - ph.z;
       const u = pr.u + dx * ch - dz * sh;
       const s = pr.s + dx * sh + dz * ch;
+      // Under each wheel: the lane's surface exactly as drawn there.
+      this.onPit[k] = pit?.locate(w.wx, w.wz)?.y ?? null;
       // Off the carriageway, a slip road (or the overpass, coming from up there) exactly as drawn under this wheel.
       this.paved[k] = Math.abs(u) > hw ? world.highway?.layout.pavedHeight(s, u, this.y) ?? null : null;
       this.surface(road, k, s, u, wet, this.paved[k] !== null);
@@ -281,6 +307,7 @@ export class Player {
       const paved = this.paved[k];
       ph.relief[k] = 0;
       if (paved !== null) this.ground[k] = paved;
+      else if (this.onPit[k] !== null) this.ground[k] = this.onPit[k]!;
       else if (Math.abs(u) <= hw) {
         const along = dx * sh + dz * ch;
         // Shoulders sit a little lower, as the road mesh draws them; kerbs stand proud.
@@ -312,7 +339,7 @@ export class Player {
       this.wheelDrop[i] = clamp(g[i] + ph.wheelRise[i] - plane, -0.15, 0.15);
     }
     // Vertical curvature (crests and dips) from the smooth ground, not the facets.
-    if (Math.abs(pr.u) <= hw) {
+    if (Math.abs(pr.u) <= hw || this.inPitLane) {
       const along = Math.cos(ph.heading - pr.h);
       ph.vertCurv = road.vertCurv(pr.s) * along * along;
     } else {
@@ -389,9 +416,9 @@ export class Player {
     const sh = Math.sin(pr.h);
     corners(this.obb, this.cs);
     let maxJ = 0;
-    for (const side of [1, -1]) {
-      // No barrier where a slip road leaves or joins: you may take the exit.
-      if (side < 0 && this.railGapAt?.(pr.s)) continue;
+    for (const side of [1, -1] as const) {
+      // No barrier where a slip road or the pit lane leaves or joins: you may take it (per 2 m segment, as drawn).
+      if (this.railGapAt?.(pr.s, side) || this.pitLane?.wallGap(Math.floor(pr.s / DS), side)) continue;
       const railU = railFor(side);
       let worst = 0;
       let wx = 0, wz = 0;

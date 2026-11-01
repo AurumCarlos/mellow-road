@@ -106,12 +106,14 @@ export interface BodyBox {
 const cellKey = (gx: number, gz: number): number => gx * 73856093 + gz;
 
 /**
- * Lays out a circuit's barriers and grandstands in world space. Street
+ * Lays out a circuit's barriers and grandstands in world space, plus other
+ * solid `buildings` the cars hit but the stands' mesh does not draw (the
+ * pit garages, drawn with the pit lane). Street
  * circuits keep the walls drawn and enforced along the road's own profile
  * (Player.rails): OpenStreetMap only knows a small part of them, so their
  * data barriers are left out and only their grandstands come from the data.
  */
-export function buildBarrierSet(road: RoadPath, data: TracksideData): BarrierSet {
+export function buildBarrierSet(road: RoadPath, data: TracksideData, buildings: readonly Footprint[] = []): BarrierSet {
   const runs = data.style === 'street' ? [] : joinRuns(road, data.barriers);
   const stands = data.stands.filter((f) => standClear(road, f));
   const set: BarrierSet = { runs, stands, segments: [], solids: [], tips: [], grid: new Map() };
@@ -145,7 +147,7 @@ export function buildBarrierSet(road: RoadPath, data: TracksideData): BarrierSet
       }
     }
   }
-  for (const f of stands) {
+  for (const f of [...stands, ...buildings]) {
     const pts = openRing(f.pts);
     let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity, cx = 0, cz = 0;
     for (let k = 0; k < pts.length; k += 2) {

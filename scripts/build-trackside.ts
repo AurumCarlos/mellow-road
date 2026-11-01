@@ -34,9 +34,11 @@
 //     "barriers": [{ "s0", "s1", "side", "u", "kind" }],        // kind: wall, guardRail, tyres, tecpro, fence
 //     "stands": [{ "pts": [x0, z0, x1, z1, …], "height" }],     // world metres (circuit frame)
 //     "remove": [{ "what": "barriers" | "stands", "s0", "s1", "side" }], // drops the OSM / rule ones there
-//     "pitLane": { "entryS", "exitS", "side", "centreline": [[x, z], …], "boxS": [s0, s1] }
+//     "pitLane": { "entryS", "exitS", "side", "centreline": [[x, z], …], "boxS": [s0, s1] }, // beats OSM's
+//     "kerbs": [{ "s0", "s1", "side", "type" }]                 // type: flat, standard, high, sausage; beats the rules
 //   }
-// A range with s0 > s1 wraps past the start/finish line.
+// A range with s0 > s1 wraps past the start/finish line. The game's developer mode (README) writes zone lines and
+// pit lanes ready to paste here.
 //
 // Prints, per circuit: zones and barriers by source, stands, the share of the trackside covered by
 // OpenStreetMap (first 10 m past the kerbs, then the first 40 m), the gzipped size of the file, and the pit lane
@@ -51,6 +53,7 @@ import { f1 } from '../src/modes/f1';
 import { computeRacingLine } from '../src/world/racingLine';
 import { brakeBoards } from '../src/world/brakeBoards';
 import { findPitLane, lengthOf } from './pitLane';
+import { choosePitLane, manualKerbs, type ManualKerb } from './tracksideManual';
 import {
   packTrackside,
   type Barrier,
@@ -372,6 +375,7 @@ interface Manual {
   stands?: { pts: number[]; height: number }[];
   remove?: { what: 'barriers' | 'stands'; s0: number; s1: number; side?: Side }[];
   pitLane?: Omit<PitLane, 'source'>;
+  kerbs?: ManualKerb[];
 }
 
 /** Whether s lies in [s0, s1], a range that may wrap past the line. */
@@ -799,13 +803,14 @@ function build(c: CircuitData): { data: TracksideData; summary: Summary } {
   for (const m of manual.stands ?? []) stands.push({ pts: m.pts.map(r1), height: m.height, source: 'manual' });
 
   // --- Pit lane (scripts/pitLane.ts): named or tagged in OSM, else recognised by its shape, else none.
-  const pit = manual.pitLane
-    ? { lane: { ...manual.pitLane, source: 'manual' as const }, length: lengthOf(manual.pitLane.centreline), crossing: null, rejected: [] }
-    : findPitLane(
-        road,
-        osm.filter((e) => e.type === 'way' && e.tags.highway && e.geometry).map((e) => ({ tags: e.tags, pts: local(e.geometry!) })),
-      );
+  const pit = choosePitLane(
+    manual.pitLane,
+    () => findPitLane(road, osm.filter((e) => e.type === 'way' && e.tags.highway && e.geometry).map((e) => ({ tags: e.tags, pts: local(e.geometry!) }))),
+    lengthOf,
+  );
   const pitLane = pit.lane ?? undefined;
+  // --- Kerbs laid by hand (the rules lay the others in the game).
+  const kerbs = manualKerbs(manual.kerbs, L);
 
   const data: TracksideData = {
     id: c.id,
@@ -818,6 +823,7 @@ function build(c: CircuitData): { data: TracksideData; summary: Summary } {
     barriers: checked.map((b) => ({ ...b, s0: r1(b.s0), s1: r1(b.s1), u: r1(b.u) })).sort((a, b) => a.s0 - b.s0 || a.side - b.side || a.u - b.u),
     stands,
     pitLane,
+    ...(kerbs.length ? { kerbs } : {}),
   };
   const count = <T extends { source: TracksideSource }>(xs: T[]) => ({
     manual: xs.filter((x) => x.source === 'manual').length,

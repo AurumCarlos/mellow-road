@@ -44,11 +44,15 @@ export class LapTimer {
     this.valid = false;
   }
 
-  /** Returns 'lap' when a lap was completed this step, 'best' when it is also a new record. */
-  update(dt: number, sPrev: number, s: number): 'lap' | 'best' | null {
+  /**
+   * Returns 'lap' when a lap was completed this step, 'best' when it is also a new record.
+   * @param leap s may jump this step without cutting the track: the car is in a pit lane that runs inside a
+   * corner, where its nearest point of the lap sweeps round it
+   */
+  update(dt: number, sPrev: number, s: number, leap = false): 'lap' | 'best' | null {
     if (this.current !== null) this.current += dt;
     // A jump far beyond what the car can travel in one step means the track was cut.
-    const cut = Math.abs(s - sPrev) > 40;
+    const cut = !leap && Math.abs(s - sPrev) > 40;
     if (cut) this.valid = false;
     const idx = Math.floor(s / this.length);
     if (this.top === null) this.top = Math.floor(sPrev / this.length);

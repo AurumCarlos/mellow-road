@@ -25,6 +25,12 @@ export class Terrain {
   shape: ((p: RoadProjection, v: number) => number) | null = null;
   /** How much further than the usual blend band the road still shapes the ground. */
   extraReach = 0;
+  /**
+   * Distance of a point from paved ground beyond the road (a circuit's pit
+   * lane), counted like `lastDist` from the road's edge, or null for none:
+   * trees and rocks keep clear of it as of the road.
+   */
+  clearance: ((p: RoadProjection) => number) | null = null;
 
   constructor(
     private road: RoadPath,
@@ -83,6 +89,7 @@ export class Terrain {
     const y = p.y + this.road.bank(p.s) * Math.max(-hw, Math.min(hw, p.u));
     // Circuits sit the ground a little lower: steep, winding sections need margin for the terrain's triangles.
     const v = lerp(y - (this.road.loop ? 0.8 : 0.3), base, t);
+    if (this.clearance) this.lastDist = Math.min(d, this.clearance(p));
     return this.shape ? this.shape(p, v) : v;
   }
 
@@ -143,6 +150,11 @@ export class Terrain {
 
   get margin(): number {
     return this.flatWidth + BLEND + 4 + this.extraReach;
+  }
+
+  /** Forgets the heights computed so far: call after changing `shape`. */
+  reshaped(): void {
+    this.vertexCache.clear();
   }
 
   /** Spacing of the rendered terrain grid (tile size / resolution); 0 = unknown. */

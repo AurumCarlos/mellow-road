@@ -18,6 +18,8 @@ export interface HudData {
   sectors: SectorCell[] | null;
   /** Live gap to the reference lap (s), null without one. */
   delta: number | null;
+  /** Pit lane status line (limiter on, speed limit), or null. */
+  pit: string | null;
 }
 
 /** Minimal HUD: speed and mode, everything else small and optional. */
@@ -77,6 +79,7 @@ export class Hud {
       if (lap.last !== null) lines.push(`<span class="lap${lap.lastValid ? '' : ' void'}">last ${formatLap(lap.last)}${lap.lastValid ? '' : ' (invalid)'}</span>`);
       if (lap.best !== null) lines.push(`<span class="lap">best ${formatLap(lap.best)}</span>`);
     }
+    if (d.pit) lines.push(`<span class="pit">${d.pit}</span>`);
     if (d.driftAngle !== null && Math.abs(d.driftAngle) > 4) lines.push(`<span class="drift-angle">angle ${Math.round(Math.abs(d.driftAngle))}°</span>`);
     if (d.driftScore !== null) lines.push(`drift ${Math.round(d.driftScore).toLocaleString('en-US')}`);
     if (d.nearMisses !== null) {

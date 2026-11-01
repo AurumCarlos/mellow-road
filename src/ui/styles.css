@@ -745,3 +745,34 @@ button.ghost:hover {
   font-size: 14px;
   color: var(--ink-dim);
 }
+
+/* ---------- Developer overlay ---------- */
+.dev-panel {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  max-width: min(720px, calc(100% - 24px));
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(10, 12, 18, 0.72);
+  color: #e6e8ec;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  pointer-events: none;
+  z-index: 20;
+}
+.dev-panel pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.dev-panel .copied {
+  margin-top: 6px;
+  color: #b9e3a3;
+}
+.dev-panel .copied:empty {
+  display: none;
+}
+.hud .pit {
+  color: #f2c94c;
+  letter-spacing: 0.06em;
+}

@@ -15,6 +15,7 @@ import { Minimap } from './ui/minimap';
 import { Menu, type RaceChoice } from './ui/menu';
 import { SettingsPanel } from './ui/settingsPanel';
 import { TouchControls } from './ui/touch';
+import { DevPanel } from './ui/devPanel';
 import { TyreWidget } from './ui/tyreWidget';
 import { createCarMaterials, type CarMaterials } from './vehicle/carModel';
 import type { Assists, Controls } from './vehicle/carPhysics';
@@ -28,6 +29,8 @@ import { CIRCUITS, type CircuitData } from './world/circuitData';
 import { parseGhost, serializeGhost, type GhostPose } from './world/ghost';
 import { formatLap } from './world/lapTimer';
 import { LapTiming } from './world/lapTiming';
+import { groundAt, pitLaneEntry, PitRecorder, pitSummary, zoneLine, type Mark } from './world/devProbe';
+import { limiterThrottle, offTrack, watchPit } from './world/pitLane';
 import { computeRacingLine, RacingLineView, type RacingLine } from './world/racingLine';
 import { Rain } from './world/rain';
 import { sectorBounds } from './world/sectors';
@@ -53,8 +56,9 @@ interface Session {
   pose: GhostPose;
   /** Ideal line for this circuit and car (null on the endless road). */
   line: RacingLine | null;
-  /** Arc length at the previous step (lap timing). */
+  /** Arc length and offset at the previous step (lap timing, pit lane lines). */
   prevS: number;
+  prevU: number;
   /** Last crossing of the line written to the tyres' history (lap index). */
   lastLine: number;
 }
@@ -87,6 +91,10 @@ export class Game {
   private tyreWidget: TyreWidget;
   private panel: SettingsPanel;
   private touch: TouchControls | null = null;
+  /** Developer overlay and tools (docs/specs/bord-de-piste.md §6). */
+  private dev: DevPanel;
+  private devMark: Mark | null = null;
+  private recorder: PitRecorder | null = null;
   private menuNav: GamepadNav;
   private panelNav: GamepadNav;
   private carMats: CarMaterials = createCarMaterials();
@@ -125,6 +133,7 @@ export class Game {
     this.hud = new Hud(ui);
     this.minimap = new Minimap(ui);
     this.tyreWidget = new TyreWidget(ui);
+    this.dev = new DevPanel(ui);
     this.panel = new SettingsPanel(ui, this.settings, {
       onChange: (k, v) => this.change(k, v),
       onSeed: (seed) => {
@@ -205,7 +214,9 @@ export class Game {
     if (ghost) this.scene.add(ghost.visual.root);
     const line = circuit ? computeRacingLine(world.road, mode.car) : null;
     const pose: GhostPose = { x: 0, y: 0, z: 0, heading: 0, steer: 0, roll: 0, pitch: 0, groundRoll: 0, groundPitch: 0 };
-    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, timing, ghost, pose, prevS: world.spawnS, line, lastLine: Math.floor(world.spawnS / L) };
+    this.s = { mode, world, player, traffic, skids, smoke, driftScore: 0, circuit, timing, ghost, pose, prevS: world.spawnS, prevU: 0, line, lastLine: Math.floor(world.spawnS / L) };
+    this.devMark = null;
+    this.recorder = null;
     this.cam.snap();
     player.render(1);
   }
@@ -254,7 +265,9 @@ export class Game {
     this.audio.init();
     this.audio.resetEvents();
     if (s.circuit) {
-      this.hud.showHint(`${s.circuit.name} · out lap, the timer starts at the line`, 6);
+      const pit = s.world.pitStatus;
+      const none = pit && pit.state !== 'active' ? ' · Pit lane unavailable on this circuit' : '';
+      this.hud.showHint(`${s.circuit.name} · out lap, the timer starts at the line${none}`, 6);
       return;
     }
     this.hud.showHint(
@@ -370,6 +383,9 @@ export class Game {
       c.brake = this.input.brake;
       c.handbrake = this.input.handbrake;
     } else Object.assign(c, IDLE);
+    // The pit limiter holds the car at the lane's speed limit.
+    const pit = s.world.pitLane;
+    if (pit && s.player.limiter) c.throttle = limiterThrottle(c.throttle, ph.vx, pit.limitKmh);
     const assists: Assists = {
       abs: this.settings.abs,
       autoGear: this.settings.autoGear,
@@ -416,11 +432,26 @@ export class Game {
     const pr = s.player.proj;
     if (s.player.recover) {
       timing.invalidate();
+      s.prevU = pr.u;
       return;
     }
-    // Leaving the paved area (track, kerbs and run-off) voids the lap.
-    if (Math.abs(pr.u) > s.world.road.halfWidth) timing.invalidate();
+    // Leaving the paved area (track, kerbs and run-off) voids the lap; the pit lane does not.
+    const pit = s.world.pitLane;
     const ph = s.player.phys;
+    if (offTrack(s.world.road, pit, pr.u, ph.x, ph.z)) timing.invalidate();
+    if (pit) {
+      // Its white lines may not be crossed, its speed limit not passed.
+      const ev = watchPit(pit, s.player.pit, s.prevS, s.prevU, pr.s, pr.u, ph.x, ph.z, ph.vx);
+      if (ev.crossed) {
+        timing.invalidate();
+        this.hud.showHint(`Pit ${ev.crossed} line crossed · lap invalid`, 3);
+      }
+      if (ev.speeding) {
+        timing.invalidate();
+        this.hud.showHint(`Speeding in the pit lane (${pit.limitKmh} km/h) · lap invalid`, 3);
+      }
+    }
+    s.prevU = pr.u;
     const p = s.pose;
     p.x = ph.x;
     p.y = s.player.y;
@@ -431,7 +462,7 @@ export class Game {
     p.pitch = ph.pitch;
     p.groundRoll = Math.atan(s.world.road.bank(pr.s));
     p.groundPitch = -Math.atan(ph.slope);
-    const ev = timing.step(dt, s.prevS, pr.s, p);
+    const ev = timing.step(dt, s.prevS, pr.s, p, s.player.inPitLane);
     s.prevS = pr.s;
     // Each crossing of the line (out lap included) closes a lap of the tyres' stint history.
     const line = Math.floor(pr.s / s.world.road.lapLength);
@@ -473,7 +504,11 @@ export class Game {
       if (a === 'hud') this.hud.toggle();
       if (a === 'shiftUp' && !this.settings.autoGear) s.player.phys.gearbox.shiftUp(s.player.phys.vx);
       if (a === 'shiftDown' && !this.settings.autoGear) s.player.phys.gearbox.shiftDown(s.player.phys.vx);
+      if (a === 'limiter') this.toggleLimiter(s);
+      if (a === 'dev' || (this.dev.visible && a.startsWith('dev'))) this.devAction(s, a);
     }
+    if (this.recorder && this.state === 'drive') this.recorder.add(s.player.phys.x, s.player.phys.z);
+    this.dev.update(dt, () => this.devLines(s));
 
     const ph = s.player.phys;
     const pr = s.player.proj;
@@ -558,11 +593,12 @@ export class Game {
         driftScore: s.mode.id === 'drift' && this.settings.showDriftScore ? s.driftScore : null,
         nearMisses: s.traffic && this.settings.showStats ? s.traffic.nearMisses : null,
         distanceKm: this.settings.showStats ? s.player.distance / 1000 : null,
-        lost: Math.abs(pr.u) > s.world.road.halfWidth + 25 || (ph.speed < 1 && Math.abs(ph.slipAngle) > 1.2),
+        lost: (Math.abs(pr.u) > s.world.road.halfWidth + 25 && !s.player.inPitLane) || (ph.speed < 1 && Math.abs(ph.slipAngle) > 1.2),
         track: s.circuit?.name ?? null,
         lap: s.timing?.timer ?? null,
         sectors: s.timing?.readout() ?? null,
         delta: s.timing?.delta() ?? null,
+        pit: s.player.limiter && s.world.pitLane ? `pit limiter · ${s.world.pitLane.limitKmh} km/h` : null,
       });
     }
     // Minimap: only while driving (or paused), hidden with the HUD (H) or in the settings.
@@ -574,6 +610,77 @@ export class Game {
     if (tyresShown) this.tyreWidget.update(dt, s.player.tyres);
 
     this.renderer.render(this.scene, this.cam.camera);
+  }
+
+  /** The pit limiter key: on and off where the circuit has a pit lane in play. */
+  private toggleLimiter(s: Session): void {
+    if (!s.circuit) return;
+    if (!s.world.pitLane) {
+      s.player.limiter = false;
+      this.hud.showHint(s.world.pitStatus ? 'Pit lane unavailable on this circuit' : 'Pit lane not loaded yet', 3);
+      return;
+    }
+    s.player.limiter = !s.player.limiter;
+    this.hud.showHint(s.player.limiter ? `Pit limiter on · ${s.world.pitLane.limitKmh} km/h` : 'Pit limiter off', 2);
+  }
+
+  /** Developer tools (README, "Developer mode"): overlay, zone corners, pit lane recording and copy. */
+  private devAction(s: Session, a: string): void {
+    const pr = s.player.proj;
+    const road = s.world.road;
+    const id = s.circuit?.id ?? 'road';
+    if (a === 'dev') {
+      this.dev.toggle();
+      return;
+    }
+    if (!road.loop) {
+      this.dev.note('The tools work on circuits.');
+      return;
+    }
+    if (a === 'devZone') {
+      if (!this.devMark) {
+        this.devMark = { s: pr.s, u: pr.u };
+        this.dev.note(`Zone corner at s ${pr.s.toFixed(1)}, u ${pr.u.toFixed(2)}: drive to the opposite corner and press K again.`);
+        return;
+      }
+      const under = groundAt(road, s.world.trackside, s.world.pitLane, this.devMark.s, this.devMark.u).what;
+      this.dev.copy(`Zone for scripts/trackside/manual/${id}.json, "zones"`, zoneLine(road, this.devMark, { s: pr.s, u: pr.u }, under));
+      this.devMark = null;
+    } else if (a === 'devRecord') {
+      if (!this.recorder) {
+        this.recorder = new PitRecorder();
+        this.dev.note('Recording the pit lane: drive it from where it leaves the track to where it joins it again, then press P.');
+        return;
+      }
+      const lane = this.recorder.finish(road);
+      this.recorder = null;
+      if (typeof lane === 'string') this.dev.note(`Pit lane not recorded: ${lane}.`);
+      else this.dev.copy(`Pit lane for scripts/trackside/manual/${id}.json`, pitLaneEntry(lane));
+    } else if (a === 'devPitCopy') {
+      const lane = s.world.trackside?.pitLane;
+      if (lane) this.dev.copy(`This circuit's pit lane (${lane.source}) as a manual entry for scripts/trackside/manual/${id}.json`, pitLaneEntry(lane));
+      else this.dev.note("No pit lane in this circuit's data.");
+    }
+  }
+
+  /** The overlay's live lines. */
+  private devLines(s: Session): string[] {
+    const pr = s.player.proj;
+    const w = s.world;
+    const L = w.road.lapLength;
+    const at = groundAt(w.road, w.trackside, w.pitLane, pr.s, pr.u);
+    const lines = [
+      `DEV · ${s.circuit ? `${s.circuit.id} ${s.circuit.name}` : 'road'} · s ${(L ? ((pr.s % L) + L) % L : pr.s).toFixed(1)} · u ${pr.u.toFixed(2)} · ${Math.round(s.player.phys.vx * KMH)} km/h`,
+      `under the car: ${at.what} · ${at.source}`,
+    ];
+    if (s.circuit) {
+      const pit = s.player.pit;
+      lines.push(pitSummary(w.pitStatus) + (pit.inLane ? ` · in the lane${pit.inZone ? ', speed limited' : ''}` : ''));
+      if (this.devMark) lines.push(`zone corner: s ${this.devMark.s.toFixed(1)}, u ${this.devMark.u.toFixed(2)}`);
+      if (this.recorder) lines.push(`recording the pit lane: ${Math.round(this.recorder.length)} m (P to stop)`);
+      lines.push('K: zone corner, then K: copy the zone · P: record a pit lane · O: copy the pit lane as manual · ² or `: hide');
+    }
+    return lines;
   }
 
   /** Debug/test helper exposed on window.__game. */

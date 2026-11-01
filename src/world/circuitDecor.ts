@@ -4,6 +4,7 @@ import { GeomBuilder } from './geom';
 import { DS, type RoadPath } from './road';
 import type { Terrain } from './terrain';
 import { clear } from './trackside';
+import type { PitLaneLayout } from './pitLane';
 import type { Footprint } from './tracksideData';
 
 /** Samples of the start straight the generic grandstand and pit garages line. */
@@ -22,7 +23,7 @@ function standsNear(road: RoadPath, stands: readonly Footprint[], i0: number, i1
 }
 
 /** Box aligned with heading h (forward = (sin h, cos h)), centred at (x, y, z). */
-function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along: number, across: number, height: number, color: number): void {
+export function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along: number, across: number, height: number, color: number): void {
   const fx = Math.sin(h), fz = Math.cos(h);
   const lx = Math.cos(h), lz = -Math.sin(h);
   const c = (a: number, b: number, dy: number) => [x + fx * a + lx * b, y + dy, z + fz * a + lz * b];
@@ -77,6 +78,8 @@ function brakeBoard(g: GeomBuilder, road: RoadPath, terrain: Terrain, b: BrakeBo
  * `brakeBoards`), and pillars under raised sections.
  *
  * @param realStands footprints of the circuit's real grandstands (trackside data), if any
+ * @param pit the circuit's pit lane in play: its garages replace the generic
+ * ones, and nothing generic stands on it
  */
 export function buildCircuitDecor(
   road: RoadPath,
@@ -84,6 +87,7 @@ export function buildCircuitDecor(
   mat: THREE.Material,
   boards: readonly BrakeBoard[] = [],
   realStands: readonly Footprint[] = [],
+  pit: PitLaneLayout | null = null,
 ): { group: THREE.Group; dispose(): void } {
   const g = new GeomBuilder();
   const p = road.params;
@@ -108,7 +112,7 @@ export function buildCircuitDecor(
     const lx = Math.cos(q.h), lz = -Math.sin(q.h);
     const stand = -(edge + 4);
     const sx = q.x + lx * stand, sz = q.z + lz * stand;
-    if (generic && clear(road, sx, sz, i, edge + 6)) {
+    if (generic && clear(road, sx, sz, i, edge + 6) && !pit?.coversAt(i * DS, stand - 3, 4)) {
       for (let step = 0; step < 5; step++) {
         const u = stand - 1 - step * 1.2;
         const hgt = 1.2 + step * 1.1;
@@ -116,12 +120,12 @@ export function buildCircuitDecor(
       }
       obox(g, q.x + lx * (stand - 6), q.y + 7.6, q.z + lz * (stand - 6), q.h, DS * 3, 7, 0.3, 0xd8dade);
     }
-    const pit = edge + 5;
-    const px = q.x + lx * pit, pz = q.z + lz * pit;
-    if (i % 6 === 0 && clear(road, px, pz, i, edge + 6)) obox(g, px + lx * 3, q.y + 2.4, pz + lz * 3, q.h, DS * 6 - 0.4, 7, 5.8, 0xc9ccd1);
+    const garage = edge + 5;
+    const px = q.x + lx * garage, pz = q.z + lz * garage;
+    if (!pit && i % 6 === 0 && clear(road, px, pz, i, edge + 6)) obox(g, px + lx * 3, q.y + 2.4, pz + lz * 3, q.h, DS * 6 - 0.4, 7, 5.8, 0xc9ccd1);
   }
 
-  for (const b of boards) brakeBoard(g, road, terrain, b);
+  for (const b of boards) if (!pit?.coversAt(b.s, b.u ?? boardOffset(road, b.side), 1)) brakeBoard(g, road, terrain, b);
 
   // Pillars wherever the track stands clear of the ground (bridges, Monaco's
   // hairpin above the tunnel), but never on a road passing underneath.
