@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { hash1, mulberry32 } from '../core/rng';
 import { lerp, smoothstep } from '../core/math';
 import { GeomBuilder } from './geom';
-import { DS, type RoadPath, type RoadPoint, type RoadProjection } from './road';
+import { DS, SHOULDER_DY, type RoadPath, type RoadPoint, type RoadProjection } from './road';
 import { CHUNK_SAMPLES, type RoadHooks } from './roadMesh';
+import { CorridorJoin, type CorridorSection } from './sideCorridor';
 import type { Terrain } from './terrain';
 
 /** Length of a layout block: each holds at most one big feature. */
@@ -18,9 +19,17 @@ const TUNNEL_H = 6.6;
 export const EXIT_FROM = 350;
 export const EXIT_TO = 12;
 export const ENTRY_TO = 400;
-/** How far the slip roads swing out to meet the overpass road. */
-const RAMP_SWING = 52;
-const RAMP_W = 4.2;
+/** How far the outer edge of a slip road swings out from the hard shoulder's to meet the overpass road. */
+const RAMP_SWING = 52.9;
+/** Paved width of a slip road: a 4.2 m carriageway and a 0.3 m strip each side, where its barriers stand. */
+const RAMP_W = 4.8;
+/** Where the exit starts leaving the hard shoulder, and where the entry is back on it (0..1 along each). */
+const EXIT_SPLIT = 0.25;
+const ENTRY_MERGE = 0.7;
+/** Half the overpass deck's width (along the motorway). */
+const DECK_HALF = 5;
+/** Diagonal of the coarsest terrain grid cell (256 m / 24): how far a terrain triangle reaches. */
+const CELL_REACH = 16;
 /** Length over which the hill slopes down in front of each tunnel portal. */
 const SLOPE = 40;
 
@@ -43,9 +52,9 @@ interface Block {
 export interface RampPoint {
   /** Lateral offset of the slip road centre (negative: right of the motorway). */
   u: number;
-  /** Height above the motorway at that arc length. */
+  /** Height above the motorway at that arc length (its surface is flush with the hard shoulder, SHOULDER_DY lower). */
   y: number;
-  /** Paved width. */
+  /** Paved width (the hard shoulder's where it runs on it). */
   w: number;
   /** 0..1 along the slip road (exit: from the motorway; entry: towards it). */
   t: number;
@@ -92,6 +101,11 @@ export class HighwayLayout {
   /** Overpass deck ends (u). */
   readonly deckR: number;
   readonly deckL: number;
+  /** How the slip roads join the right edge of the hard shoulder. */
+  readonly join: CorridorJoin;
+  /** Where (0..1) the exit comes off the hard shoulder's edge, and where the entry reaches it. */
+  private exitLeave: number;
+  private entryJoin: number;
   private blocks = new Map<number, Block>();
 
   constructor(
@@ -108,8 +122,14 @@ export class HighwayLayout {
     this.oppLanes1 = this.oppLanes0 + p.width;
     this.opp1 = this.oppLanes1 + this.shR;
     this.laneW = p.width / p.lanes;
-    this.deckR = -(this.W + 1.5 + RAMP_SWING + RAMP_W);
+    // The deck reaches 1.8 m beyond the slip roads' outer edge.
+    this.deckR = -(this.W + this.shR + RAMP_SWING + 1.8);
     this.deckL = this.opp1 + 6;
+    this.join = new CorridorJoin(-1, this.W + this.shR, SHOULDER_DY);
+    // Slip roads stay level with the motorway while they touch it: find where they come off its edge.
+    const plan = (f: (t: number) => RampPoint) => (t: number) => (t < 0 || t > 1 ? null : this.section(f(t)));
+    this.exitLeave = this.join.breaks(plan((t) => this.exitBand(t)), 0, 1, 0.01)[1];
+    this.entryJoin = this.join.breaks(plan((t) => this.entryBand(t)), 0, 1, 0.01)[0];
   }
 
   /** Lane centres of the oncoming carriageway, its slow lane (outermost) first. */
@@ -184,23 +204,72 @@ export class HighwayLayout {
     return this.blocksAround((s0 + s1) / 2, (s1 - s0) / 2 + 10).flatMap((b) => (b.breakdown !== null && b.breakdown >= s0 && b.breakdown < s1 ? [b.breakdown] : []));
   }
 
-  /** Exit slip road at arc length s (diverges from the hard shoulder, climbs to the overpass). */
+  /**
+   * Plan of a slip road from its paved width and how far its outer edge has
+   * swung out from the hard shoulder's: on the shoulder it is the shoulder
+   * itself, and where it narrows to nothing (end of the acceleration lane)
+   * its inner edge stays on lane 0's.
+   */
+  private band(swing: number, w: number, t: number): RampPoint {
+    const far = this.W + this.shR + swing - Math.max(0, this.shR - w);
+    return { u: -(far - w / 2), y: 0, w, t };
+  }
+
+  /** The exit's plan at 0..1: the hard shoulder, then it widens and swings out. */
+  private exitBand(t: number): RampPoint {
+    const w = this.shR + (RAMP_W - this.shR) * smoothstep(EXIT_SPLIT, EXIT_SPLIT + 0.2, t);
+    return this.band(RAMP_SWING * smoothstep(EXIT_SPLIT, 1, t), w, t);
+  }
+
+  /** The entry's plan at 0..1: swings in onto the hard shoulder, which then tapers into lane 0. */
+  private entryBand(t: number): RampPoint {
+    const w = (this.shR + (RAMP_W - this.shR) * (1 - smoothstep(ENTRY_MERGE - 0.2, ENTRY_MERGE, t))) * (1 - smoothstep(0.85, 1, t));
+    return this.band(RAMP_SWING * (1 - smoothstep(0, ENTRY_MERGE, t)), w, t);
+  }
+
+  /**
+   * Exit slip road at arc length s: the hard shoulder serves as a
+   * deceleration lane, then the slip road tapers off its edge and, once
+   * clear of it, climbs to the overpass.
+   */
   exitAt(j: Junction, s: number): RampPoint | null {
     const a = j.s - EXIT_FROM;
     const b = j.s - EXIT_TO;
     if (s < a || s > b) return null;
-    const t = (s - a) / (b - a);
-    return { u: -(this.W + 1.5) - RAMP_SWING * smoothstep(0.25, 1, t), y: DECK_H * smoothstep(0.35, 1, t), w: RAMP_W, t };
+    const q = this.exitBand((s - a) / (b - a));
+    q.y = DECK_H * smoothstep(this.exitLeave, 1, q.t);
+    return q;
   }
 
-  /** Entry slip road: comes down from the overpass and becomes an acceleration lane. */
+  /** Entry slip road: comes down from the overpass, reaches the hard shoulder level with it and becomes an acceleration lane. */
   entryAt(j: Junction, s: number): RampPoint | null {
     const a = j.s + EXIT_TO;
     const b = j.s + ENTRY_TO;
     if (s < a || s > b) return null;
-    const t = (s - a) / (b - a);
-    const w = RAMP_W * (1 - smoothstep(0.85, 1, t));
-    return { u: -(this.W + 1.5) - RAMP_SWING * (1 - smoothstep(0, 0.7, t)) + (RAMP_W - w) / 2, y: DECK_H * (1 - smoothstep(0, 0.6, t)), w, t };
+    const q = this.entryBand((s - a) / (b - a));
+    q.y = DECK_H * (1 - smoothstep(0, this.entryJoin, q.t));
+    return q;
+  }
+
+  /** A slip road point as a side corridor of the motorway. */
+  section(q: RampPoint): CorridorSection {
+    return { u0: q.u - q.w / 2, u1: q.u + q.w / 2, y: q.y };
+  }
+
+  /**
+   * Arc lengths where a junction's slip roads come off or onto the edge of
+   * the hard shoulder, or start or stop reaching beyond it: the slip road
+   * meshes put a row at each so their clipped edges follow it exactly.
+   */
+  rampBreaks(j: Junction): number[] {
+    const at = (path: (s: number) => RampPoint | null) => (s: number) => {
+      const q = path(s);
+      return q ? this.section(q) : null;
+    };
+    return [
+      ...this.join.breaks(at((s) => this.exitAt(j, s)), j.s - EXIT_FROM, j.s - EXIT_TO),
+      ...this.join.breaks(at((s) => this.entryAt(j, s)), j.s + EXIT_TO, j.s + ENTRY_TO),
+    ];
   }
 
   /** Slip lane beside lane 0 (the hard shoulder becomes a lane): dashed edge line. */
@@ -208,26 +277,86 @@ export class HighwayLayout {
     const j = this.junctionNear(s);
     if (!j) return false;
     const e = this.exitAt(j, s);
-    if (e && e.t < 0.3) return true;
+    if (e && e.t <= this.exitLeave) return true;
     const n = this.entryAt(j, s);
-    return !!n && n.t > 0.68;
+    return !!n && n.t >= this.entryJoin;
   }
 
-  /** No barrier on the right where a slip road leaves or joins. */
+  /**
+   * No barrier on the right from where the exit starts leaving the hard
+   * shoulder to the overpass, and from the overpass to where the entry is
+   * back on the shoulder. Decided per 2 m road segment, as the barrier is
+   * drawn, so the car meets the barrier exactly where it is drawn.
+   */
   railGap(s: number): boolean {
-    const j = this.junctionNear(s);
+    const s0 = Math.floor(s / DS) * DS;
+    const s1 = s0 + DS;
+    const j = this.junctionNear(s0) ?? this.junctionNear(s1);
     if (!j) return false;
-    const e = this.exitAt(j, s);
-    if (e && e.t >= 0.2) return true;
-    const n = this.entryAt(j, s);
-    return !!n && n.t <= 0.8;
+    const split = j.s - EXIT_FROM + (EXIT_FROM - EXIT_TO) * EXIT_SPLIT;
+    const merge = j.s + EXIT_TO + (ENTRY_TO - EXIT_TO) * ENTRY_MERGE;
+    return (s1 > split && s0 < j.s - EXIT_TO) || (s1 > j.s + EXIT_TO && s0 < merge);
   }
 
-  /** Height (above the motorway) of a slip road under (s, u), or null. */
+  /** Height (above the motorway centreline at s) of the slip road surface under (s, u), as drawn, or null. */
   rampHeight(s: number, u: number): number | null {
     const j = this.junctionNear(s);
     if (!j) return null;
-    for (const q of [this.exitAt(j, s), this.entryAt(j, s)]) if (q && Math.abs(u - q.u) <= q.w / 2 + 0.4) return q.y;
+    for (const q of [this.exitAt(j, s), this.entryAt(j, s)]) {
+      const h = q && this.join.surfaceAt(this.section(q), u);
+      if (h != null) return h;
+    }
+    return null;
+  }
+
+  /** World point on the overpass at b (straight along its own axis): u across the motorway, along it, dy above the motorway there. */
+  deckPoint(b: number, u: number, along: number, dy: number): number[] {
+    const C = this.road.sample(b);
+    const lx = Math.cos(C.h), lz = -Math.sin(C.h);
+    const fx = Math.sin(C.h), fz = Math.cos(C.h);
+    return [C.x + lx * u + fx * along, C.y + dy, C.z + lz * u + fz * along];
+  }
+
+  /**
+   * The short link between a slip road's end and the side of the overpass
+   * deck, as the four world corners GeomBuilder.quad takes (lower s first,
+   * right edge first): exactly the slip road's last section and the deck's edge.
+   */
+  linkCorners(j: Junction, exit: boolean): number[][] {
+    const sEnd = exit ? j.s - EXIT_TO : j.s + EXIT_TO;
+    const c = this.section((exit ? this.exitAt(j, sEnd) : this.entryAt(j, sEnd))!);
+    const y = this.join.surfaceY(c);
+    const ramp = (u: number) => {
+      const p = this.road.toWorld(sEnd, u);
+      return [p.x, p.y + y, p.z];
+    };
+    const deck = (u: number) => this.deckPoint(j.s, u, exit ? -DECK_HALF : DECK_HALF, DECK_H);
+    return exit ? [ramp(c.u0), ramp(c.u1), deck(c.u0), deck(c.u1)] : [deck(c.u0), deck(c.u1), ramp(c.u0), ramp(c.u1)];
+  }
+
+  /**
+   * Height of the overpass deck or of a slip road's link to it under the
+   * world point (x, z) near s, or null. Only from above (fromY near deck
+   * level): the oncoming carriageway passes under the same deck.
+   */
+  private overpassHeight(s: number, x: number, z: number, fromY: number): number | null {
+    for (const b of this.bridgesIn(s - 30, s + 30)) {
+      const C = this.road.sample(b.s);
+      const top = C.y + DECK_H;
+      if (fromY < top - 2) continue;
+      const dx = x - C.x, dz = z - C.z;
+      const across = dx * Math.cos(C.h) - dz * Math.sin(C.h);
+      const along = dx * Math.sin(C.h) + dz * Math.cos(C.h);
+      if (Math.abs(along) <= DECK_HALF && across >= this.deckR && across <= this.deckL) return top;
+      const j = this.junctionNear(b.s);
+      if (!j || j.s !== b.s) continue;
+      for (const exit of [true, false]) {
+        const [a, bb, c, d] = this.linkCorners(j, exit);
+        // GeomBuilder.quad's two triangles: (a, c, b) and (b, c, d).
+        const h = triHeight(x, z, a, c, bb) ?? triHeight(x, z, bb, c, d);
+        if (h !== null) return h;
+      }
+    }
     return null;
   }
 
@@ -245,26 +374,47 @@ export class HighwayLayout {
     }
     const j = this.junctionNear(s);
     if (j) {
-      for (const q of [this.exitAt(j, s), this.entryAt(j, s)]) {
+      // The links onto the overpass sit on the end of their slip road's embankment.
+      const link = Math.abs(s - j.s) < EXIT_TO;
+      const e = s <= j.s - EXIT_TO || link ? this.exitAt(j, Math.min(s, j.s - EXIT_TO)) : null;
+      const n = s >= j.s + EXIT_TO || link ? this.entryAt(j, Math.max(s, j.s + EXIT_TO)) : null;
+      for (const q of [e, n]) {
         if (!q || q.w <= 0) continue;
         const d = Math.abs(u - q.u);
-        out = lerp(y + q.y - 0.25, out, smoothstep(q.w / 2 + 1.5, q.w / 2 + 22, d));
+        const target = y + q.y - 0.25;
+        // Raised ground gives way to the motorway's own flat strip, so it never covers the hard shoulder.
+        // Cut ground stays down for a terrain cell's diagonal (~15 m) beyond the slip road, so no
+        // triangle of the terrain grid reaching up the cutting's side leans over the asphalt.
+        const fill = out < target;
+        const k = fill ? smoothstep(q.w / 2 + 1.5, q.w / 2 + 22, d) : smoothstep(q.w / 2 + CELL_REACH, q.w / 2 + CELL_REACH + 24, d);
+        const clear = fill ? smoothstep(this.W + this.shR + 2.5, this.W + this.shR + 14.5, -u) : 1;
+        out = lerp(out, lerp(target, out, k), clear);
       }
     }
-    for (const b of this.bridgesIn(s - 40, s + 40)) {
+    for (const b of this.bridgesIn(s - 60, s + 60)) {
       const end = u < 0 ? this.deckR - u : u - this.deckL;
-      if (end < -2) continue;
       const deckY = this.road.sample(b.s).y + DECK_H - 0.3;
+      // Never over the deck (in a cutting): down to it within a terrain cell's reach, then a steep bank.
+      const beyond = Math.max(0, Math.abs(s - b.s) - DECK_HALF, end) - CELL_REACH;
+      out = Math.min(out, deckY + Math.max(0, beyond));
+      if (end < -2) continue;
       const along = smoothstep(7, 30, Math.abs(s - b.s));
       out = lerp(lerp(deckY, out, smoothstep(40, 80, end)), out, along);
     }
     return out;
   }
 
-  /** Where the car's wheels should rest when off the main carriageway (slip roads), else null. */
-  pavedHeight(s: number, u: number, roadY: number): number | null {
+  /**
+   * Height of the paved surface under a wheel at (s, u) off the main
+   * carriageway, exactly as drawn: a slip road, else its link to the
+   * overpass or the deck (only when coming from up there, fromY), else null.
+   */
+  pavedHeight(s: number, u: number, fromY = -Infinity): number | null {
     const h = this.rampHeight(s, u);
-    return h === null ? null : roadY + h;
+    if (h !== null) return this.road.sample(s).y + h;
+    if (fromY === -Infinity) return null;
+    const p = this.road.toWorld(s, u);
+    return this.overpassHeight(s, p.x, p.z, fromY);
   }
 
   hooks(): RoadHooks {
@@ -273,6 +423,17 @@ export class HighwayLayout {
       railGap: (i, side) => side < 0 && this.railGap(i * DS),
     };
   }
+}
+
+/** Height of the triangle (a, b, c) above the point (x, z), or null when outside it. */
+function triHeight(x: number, z: number, a: number[], b: number[], c: number[]): number | null {
+  const d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+  if (Math.abs(d) < 1e-12) return null;
+  const wa = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+  const wb = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+  const wc = 1 - wa - wb;
+  if (wa < -1e-9 || wb < -1e-9 || wc < -1e-9) return null;
+  return wa * a[1] + wb * b[1] + wc * c[1];
 }
 
 export interface HighwayMaterials {
@@ -436,7 +597,7 @@ export class Highway {
       this.mound(mound, at, t, Math.max(sA, t.s0 - SLOPE), Math.min(sB, t.s1 + SLOPE));
     }
     for (const b of L.bridgesIn(sA, sB)) this.overpass(g, at, b.s);
-    this.slipRoads(g, at, sA, sB);
+    this.slipRoads(g, at, [ox, oy, oz], sA, sB);
     this.signs(g, at, sA, sB);
 
     const group = new THREE.Group();
@@ -626,7 +787,7 @@ export class Highway {
     const o = at(s, 0, 0);
     // Straight deck along the left axis at s, so it stays straight even if the motorway curves.
     const pt = (u: number, along: number, dy: number) => [o[0] + lx * u + fx * along, o[1] + dy, o[2] + lz * u + fz * along];
-    const half = 5;
+    const half = DECK_HALF;
     const top = DECK_H;
     const bottom = DECK_H - 1.3;
     const u0 = L.deckR;
@@ -636,10 +797,23 @@ export class Highway {
     g.quad(pt(u1, -half, bottom), pt(u0, -half, bottom), pt(u1, half, bottom), pt(u0, half, bottom), 0x8d8a83);
     g.quad(pt(u1, -half, bottom), pt(u1, -half, top), pt(u0, -half, bottom), pt(u0, -half, top), COL.concrete);
     g.quad(pt(u0, half, bottom), pt(u0, half, top), pt(u1, half, bottom), pt(u1, half, top), COL.concrete);
-    // Parapets.
+    // Parapets along the deck's own axis, open where a slip road's link comes onto it.
+    const slab = (ua: number, ub: number, a0: number, a1: number, y0: number, y1: number) => {
+      g.quad(pt(ua, a0, y1), pt(ub, a0, y1), pt(ua, a1, y1), pt(ub, a1, y1), COL.concrete);
+      g.quad(pt(ub, a0, y0), pt(ub, a0, y1), pt(ua, a0, y0), pt(ua, a0, y1), COL.concrete);
+      g.quad(pt(ua, a1, y0), pt(ua, a1, y1), pt(ub, a1, y0), pt(ub, a1, y1), COL.concrete);
+      g.quad(pt(ua, a0, y0), pt(ua, a0, y1), pt(ua, a1, y0), pt(ua, a1, y1), COL.concrete);
+      g.quad(pt(ub, a1, y0), pt(ub, a1, y1), pt(ub, a0, y0), pt(ub, a0, y1), COL.concrete);
+    };
+    const j = L.junctionNear(s);
     for (const side of [-1, 1]) {
       const a = side * (half - 0.2);
-      g.box(...(pt((u0 + u1) / 2, a, top + 0.5) as [number, number, number]), Math.abs(lx) * (u1 - u0) + Math.abs(fx) * 0.3, 1, Math.abs(lz) * (u1 - u0) + Math.abs(fz) * 0.3, COL.concrete);
+      let gap: [number, number] | null = null;
+      if (j && j.s === s) {
+        const q = (side < 0 ? L.exitAt(j, s - EXIT_TO) : L.entryAt(j, s + EXIT_TO))!;
+        gap = [q.u - q.w / 2, q.u + q.w / 2];
+      }
+      for (const [ua, ub] of gap ? [[u0, gap[0]], [gap[1], u1]] : [[u0, u1]]) if (ub > ua) slab(ua, ub, a - 0.15, a + 0.15, top, top + 1);
     }
     // Centre line on the overpass road.
     g.quad(pt(u0, -0.08, top + 0.02), pt(u1, -0.08, top + 0.02), pt(u0, 0.08, top + 0.02), pt(u1, 0.08, top + 0.02), COL.white);
@@ -666,51 +840,84 @@ export class Highway {
     }
   }
 
-  /** Exit and entry slip roads overlapping [sA, sB]. */
-  private slipRoads(g: GeomBuilder, at: (s: number, u: number, dy?: number) => number[], sA: number, sB: number): void {
+  /**
+   * Exit and entry slip roads overlapping [sA, sB], and their links onto the
+   * overpass deck. A slip road is only drawn beyond the hard shoulder's edge
+   * (HighwayLayout.join): where it runs on the shoulder the shoulder is the
+   * slip road, and where it leaves it, it grows out of the shoulder's edge.
+   */
+  private slipRoads(g: GeomBuilder, at: (s: number, u: number, dy?: number) => number[], origin: number[], sA: number, sB: number): void {
     const L = this.layout;
+    const J = L.join;
     const j = L.junctionNear((sA + sB) / 2) ?? L.junctionNear(sA) ?? L.junctionNear(sB);
     if (!j) return;
     const asphalt = this.road.params.colors.asphalt;
+    type Row = (u: number, dy: number) => number[];
+    const edge = J.edge;
+
+    /** A stretch of slip road between two rows: surface, edge lines, barriers away from the motorway and side walls. */
+    const segment = (r0: Row, r1: Row, a: RampPoint, b: RampPoint) => {
+      const ca = L.section(a), cb = L.section(b);
+      const [a0, a1] = J.clamp(ca.u0, ca.u1);
+      const [b0, b1] = J.clamp(cb.u0, cb.u1);
+      if (a1 - a0 < 1e-6 && b1 - b0 < 1e-6) return;
+      g.quad(r0(a0, 0), r0(a1, 0), r1(b0, 0), r1(b1, 0), asphalt);
+      // Edge lines of the carriageway, 0.6 m in from the paved edges, clipped like it.
+      for (const e of [-1, 1]) {
+        const la = J.clamp(a.u + e * (a.w / 2 - 0.6) - 0.08, a.u + e * (a.w / 2 - 0.6) + 0.08);
+        const lb = J.clamp(b.u + e * (b.w / 2 - 0.6) - 0.08, b.u + e * (b.w / 2 - 0.6) + 0.08);
+        if (la[1] - la[0] < 1e-6 && lb[1] - lb[0] < 1e-6) continue;
+        g.quad(r0(la[0], 0.01), r0(la[1], 0.01), r1(lb[0], 0.01), r1(lb[1], 0.01), COL.white);
+      }
+      const away = Math.abs(a.u) > L.W + L.shR + 4;
+      // The side towards the motorway only gets a wall once the slip road is off the shoulder's edge.
+      const free = J.near(ca) >= edge - 1e-6 && J.near(cb) >= edge - 1e-6;
+      for (const e of [-1, 1] as const) {
+        if (e > 0 && !free) continue;
+        const ua = e > 0 ? a1 : a0, ub = e > 0 ? b1 : b0;
+        if (away) {
+          const lo0 = r0(ua, 0.5), hi0 = r0(ua, 0.82), lo1 = r1(ub, 0.5), hi1 = r1(ub, 0.82);
+          g.quad(lo0, hi0, lo1, hi1, COL.metal);
+          g.quad(hi0, lo0, hi1, lo1, COL.metal);
+        }
+        const d0 = r0(ua, 0), d1 = r1(ub, 0), k0 = r0(ua + e * 1.5, -2.5), k1 = r1(ub + e * 1.5, -2.5);
+        if (e > 0) g.quad(d0, k0, d1, k1, 0x4a4a46);
+        else g.quad(k0, d0, k1, d1, 0x4a4a46);
+      }
+    };
+
+    // Rows every 2 m, plus where the clipped band changes shape (CorridorJoin.breaks).
+    const rows: number[] = [];
+    for (let s = sA; s <= sB + 1e-9; s += DS) rows.push(s);
+    for (const s of L.rampBreaks(j)) if (s > sA && s < sB) rows.push(s);
+    rows.sort((x, y) => x - y);
+    const row = (s: number, q: RampPoint): Row => {
+      const y = J.surfaceY(L.section(q));
+      return (u, dy) => at(s, u, y + dy);
+    };
     for (const path of [(s: number) => L.exitAt(j, s), (s: number) => L.entryAt(j, s)]) {
-      for (let s = sA; s < sB; s += DS) {
-        const a = path(s);
-        const b = path(s + DS);
-        if (!a || !b || a.w < 0.05) continue;
-        // Exit: the first 30 % runs on the hard shoulder (no extra surface yet); entry: the last 30 %.
-        const onShoulder = (q: RampPoint) => Math.abs(q.u + (L.W + 1.5)) < 1.6 && q.y < 0.05;
-        if (onShoulder(a) && onShoulder(b)) continue;
-        const ya = a.y + 0.03, yb = b.y + 0.03;
-        g.quad(at(s, a.u - a.w / 2, ya), at(s, a.u + a.w / 2, ya), at(s + DS, b.u - b.w / 2, yb), at(s + DS, b.u + b.w / 2, yb), asphalt);
-        // Edge lines.
-        for (const e of [-1, 1]) {
-          const ea = a.u + e * (a.w / 2 - 0.3), eb = b.u + e * (b.w / 2 - 0.3);
-          g.quad(at(s, ea - 0.08, ya + 0.01), at(s, ea + 0.08, ya + 0.01), at(s + DS, eb - 0.08, yb + 0.01), at(s + DS, eb + 0.08, yb + 0.01), COL.white);
-        }
-        // Barriers once the slip road is away from the motorway, and side walls when raised.
-        const away = Math.abs(a.u) > L.W + L.shR + 4;
-        for (const e of [-1, 1] as const) {
-          const ua = a.u + e * (a.w / 2 + 0.3), ub = b.u + e * (b.w / 2 + 0.3);
-          if (away) {
-            const b0 = at(s, ua, ya + 0.5), t0 = at(s, ua, ya + 0.82), b1 = at(s + DS, ub, yb + 0.5), t1 = at(s + DS, ub, yb + 0.82);
-            g.quad(b0, t0, b1, t1, COL.metal);
-            g.quad(t0, b0, t1, b1, COL.metal);
-          }
-          const d0 = at(s, ua, ya), d1 = at(s + DS, ub, yb), k0 = at(s, ua + e * 1.5, ya - 2.5), k1 = at(s + DS, ub + e * 1.5, yb - 2.5);
-          if (e > 0) g.quad(d0, k0, d1, k1, 0x4a4a46);
-          else g.quad(k0, d0, k1, d1, 0x4a4a46);
-        }
+      for (let k = 0; k + 1 < rows.length; k++) {
+        const s0 = rows[k], s1 = rows[k + 1];
+        const a = path(s0);
+        const b = path(s1);
+        if (!a || !b || s1 - s0 < 1e-6) continue;
+        segment(row(s0, a), row(s1, b), a, b);
       }
     }
-    // Short patches joining each slip road to the side of the overpass deck.
-    const u = L.deckR + RAMP_W / 2;
-    for (const [a, b] of [
-      [j.s - EXIT_TO, j.s - 5],
-      [j.s + 5, j.s + EXIT_TO],
-    ]) {
-      if (a < sA || a >= sB) continue;
-      const y = DECK_H + 0.03;
-      g.quad(at(a, u - RAMP_W / 2, y), at(a, u + RAMP_W / 2, y), at(b, u - RAMP_W / 2, y), at(b, u + RAMP_W / 2, y), asphalt);
+
+    // Links between each slip road's end and the side of the deck, on the same corners as the physics.
+    for (const exit of [true, false]) {
+      const sEnd = exit ? j.s - EXIT_TO : j.s + EXIT_TO;
+      if (sEnd < sA || sEnd >= sB) continue;
+      const q = (exit ? L.exitAt(j, sEnd) : L.entryAt(j, sEnd))!;
+      const ramp = row(sEnd, q);
+      const deck: Row = (u, dy) => {
+        const p = L.deckPoint(j.s, u, exit ? -DECK_HALF : DECK_HALF, DECK_H + dy);
+        return [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+      };
+      // Same corners as HighwayLayout.linkCorners, which the physics uses.
+      if (exit) segment(ramp, deck, q, q);
+      else segment(deck, ramp, q, q);
     }
   }
 

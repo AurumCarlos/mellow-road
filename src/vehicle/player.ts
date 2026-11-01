@@ -46,6 +46,8 @@ export class Player {
   private ground = [0, 0, 0, 0];
   /** How far each wheel settles into loose ground (gravel, sand). */
   private sink = [0, 0, 0, 0];
+  /** Height of the motorway slip road, overpass link or deck under each wheel, else null. */
+  private paved: (number | null)[] = [null, null, null, null];
   /** What lines the circuit (surfaces), once loaded; null on the endless road. */
   private trackside: TracksideData | null = null;
   private groundPitch = 0;
@@ -217,12 +219,16 @@ export class Player {
     const ch = Math.cos(pr.h);
     const sh = Math.sin(pr.h);
     this.trackside = world.trackside;
+    const hw = world.road.halfWidth;
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
       const dx = w.wx - ph.x;
       const dz = w.wz - ph.z;
       const u = pr.u + dx * ch - dz * sh;
-      const [g, d, sink] = this.surface(pr.s + dx * sh + dz * ch, u, wet, world.highway?.layout.rampHeight(pr.s, u) != null);
+      const s = pr.s + dx * sh + dz * ch;
+      // Off the carriageway, a slip road (or the overpass, coming from up there) exactly as drawn under this wheel.
+      this.paved[k] = Math.abs(u) > hw ? world.highway?.layout.pavedHeight(s, u, this.y) ?? null : null;
+      const [g, d, sink] = this.surface(s, u, wet, this.paved[k] !== null);
       ph.grip[k] = g;
       ph.drag[k] = d;
       this.sink[k] = sink;
@@ -235,18 +241,17 @@ export class Player {
     t.gridStep = TILE / world.quality.tileRes;
     const bank = road.bank(pr.s);
     const roadSlope = road.slope(pr.s);
-    const hw = world.road.halfWidth;
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
       const dx = w.wx - ph.x;
       const dz = w.wz - ph.z;
       const u = pr.u + dx * ch - dz * sh;
-      const ramp = Math.abs(u) > hw ? world.highway?.layout.pavedHeight(pr.s, u, pr.y) ?? null : null;
-      if (ramp !== null) this.ground[k] = ramp;
+      const paved = this.paved[k];
+      if (paved !== null) this.ground[k] = paved;
       else if (Math.abs(u) <= hw) {
         const along = dx * sh + dz * ch;
-        const kerb = this.rp.kerbs && Math.abs(u) > this.rp.width / 2 ? 0.05 : 0;
-        this.ground[k] = pr.y + roadSlope * along + bank * u + kerb;
+        // Kerbs stand proud and shoulders sit a little lower, as the road mesh draws them.
+        this.ground[k] = pr.y + roadSlope * along + bank * u + road.surfaceDy(u);
       } else this.ground[k] = t.surfaceAt(w.wx, w.wz);
       this.ground[k] -= this.sink[k];
     }

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { hash1 } from '../core/rng';
 import { GeomBuilder } from './geom';
-import { DS, type RoadPath } from './road';
+import { DS, KERB_DY, SHOULDER_DY, type RoadPath } from './road';
 
 /** Samples per road chunk (100 m). */
 export const CHUNK_SAMPLES = 50;
@@ -61,12 +61,12 @@ function buildProfile(road: RoadPath): Strip[] {
   if (p.kerbs) {
     // Circuits only paint kerbs through corners; the straights keep a plain run-off strip.
     const kerb = (i: number) => (!road.isCorner(i) ? RUNOFF : ((i >> 1) & 1) === 0 ? RED : WHITE);
-    add(W, W + 1.2, kerb, 0.05);
-    add(-W - 1.2, -W, kerb, 0.05);
+    add(W, W + 1.2, kerb, KERB_DY);
+    add(-W - 1.2, -W, kerb, KERB_DY);
     edge += 1.2;
   }
-  add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, -0.02);
-  add(-edge - p.shoulder, -edge, shoulder, -0.02);
+  add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, SHOULDER_DY);
+  add(-edge - p.shoulder, -edge, shoulder, SHOULDER_DY);
   return strips;
 }
 
@@ -170,8 +170,8 @@ export function buildRoadChunk(
     const dl0 = depthL[i - i0], dl1 = depthL[i - i0 + 1], dr0 = depthR[i - i0], dr1 = depthR[i - i0 + 1];
     // Tall skirts are retaining walls: light stone rather than the dark asphalt edge.
     const wall = (d: number) => (d > 3 ? STONE : skirt);
-    g.quad(pt(i, uMax, -0.02), pt(i, uMax + 1, -dl0), pt(i + 1, uMax, -0.02), pt(i + 1, uMax + 1, -dl1), wall(Math.max(dl0, dl1)));
-    g.quad(pt(i, uMin - 1, -dr0), pt(i, uMin, -0.02), pt(i + 1, uMin - 1, -dr1), pt(i + 1, uMin, -0.02), wall(Math.max(dr0, dr1)));
+    g.quad(pt(i, uMax, SHOULDER_DY), pt(i, uMax + 1, -dl0), pt(i + 1, uMax, SHOULDER_DY), pt(i + 1, uMax + 1, -dl1), wall(Math.max(dl0, dl1)));
+    g.quad(pt(i, uMin - 1, -dr0), pt(i, uMin, SHOULDER_DY), pt(i + 1, uMin - 1, -dr1), pt(i + 1, uMin, SHOULDER_DY), wall(Math.max(dr0, dr1)));
 
     if (road.loop) {
       // Underside of bridges, seen when driving below.
