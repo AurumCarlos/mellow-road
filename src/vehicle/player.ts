@@ -4,7 +4,8 @@ import type { ModeConfig, RoadParams } from '../modes/types';
 import { resolveContact, staticBody, type Body } from '../traffic/impulse';
 import { corners, type OBB } from '../traffic/sat';
 import { deepestContact, type BarrierContact, type BarrierSet } from '../world/barriers';
-import type { RoadProjection } from '../world/road';
+import { KERB_DRAG, KERB_GRIP, KERB_WIDTH, WET_PAINT, type KerbFeel } from '../world/kerbs';
+import { DS, type RoadPath, type RoadProjection } from '../world/road';
 import { TILE } from '../world/scenery';
 import { baseSurface, surfaceAt, type TracksideData } from '../world/tracksideData';
 import type { World } from '../world/world';
@@ -14,6 +15,8 @@ import { SURFACE_GRIP } from './surfaceGrip';
 import { TyreSet, TYRE_COMPOUNDS, type TyreCompound } from './tyreWear';
 
 const SUBSTEPS = 2;
+/** Length of a tyre's contact patch (m), over which it feels the kerb ridges averaged: ~20 cm under a racing or road car. */
+const PATCH = 0.2;
 
 interface Recover {
   t: number;
@@ -54,6 +57,7 @@ export class Player {
   private groundRoll = 0;
   /** Vertical travel of each wheel relative to the body plane, for rendering. */
   readonly wheelDrop = [0, 0, 0, 0];
+  private feel: KerbFeel = { patch: PATCH, speed: 0, rate: 240 };
   recover: Recover | null = null;
   distance = 0;
   readonly tailMat = new THREE.MeshBasicMaterial({ vertexColors: true });
@@ -166,26 +170,32 @@ export class Player {
   }
 
   /**
-   * Surface grip, rolling drag and sink at (s, u). Beyond the kerbs the
-   * circuit's trackside data decides: its zone there (gravel, run-off…), else
-   * the circuit's natural ground (grass, desert sand). Without data (endless
-   * road, data still loading, street pavements) the road profile does.
+   * Surface grip, rolling drag and sink of wheel k at (s, u). Beside the asphalt the road's kerbs (corners; a flat tarmac
+   * strip along the straights), then the circuit's trackside data: its zone
+   * there (gravel, run-off…), else the circuit's natural ground (grass,
+   * desert sand). Without data (endless road, data still loading, street
+   * pavements) the road profile does. `wet` < 1 is a wet track: its paint
+   * (the kerbs) gets slippery on top.
    */
-  private surface(s: number, u: number, wet: number, onRamp = false): [number, number, number] {
+  private surface(road: RoadPath, k: number, s: number, u: number, wet: number, onRamp: boolean): void {
     const p = this.rp;
     const a = Math.abs(u);
     const w2 = p.width / 2;
-    const kerb = w2 + (p.kerbs ? 1.2 : 0);
+    const kerb = w2 + (p.kerbs ? KERB_WIDTH : 0);
     const shoulder = u > 0 ? (p.shoulderLeft ?? p.shoulder) : p.shoulder;
     const ts = this.trackside;
     const zone = a > kerb && !onRamp && ts ? surfaceAt(ts, s, u) ?? baseSurface(ts) : null;
+    const type = a > w2 && a <= kerb && !onRamp ? road.kerbAt(Math.floor(s / DS), u < 0 ? -1 : 1) : null;
     let g: number, d: number, sink = 0;
     if (zone) ({ grip: g, drag: d, sink } = SURFACE_GRIP[zone]);
     else if (a <= w2 || onRamp) [g, d] = [1, 0];
-    else if (a <= kerb) [g, d] = [0.95, 0.004];
+    // A kerb, or along the straights a flat strip of tarmac run-off.
+    else if (a <= kerb) ({ grip: g, drag: d } = type ? { grip: KERB_GRIP * (wet < 1 ? WET_PAINT : 1), drag: KERB_DRAG } : SURFACE_GRIP.tarmacRunoff);
     else if (a <= kerb + shoulder) [g, d] = p.markings === 'highway' ? [0.95, 0.002] : [0.72, 0.03];
     else [g, d] = [0.6, 0.05];
-    return [g * wet, d, sink];
+    this.phys.grip[k] = g * wet;
+    this.phys.drag[k] = d;
+    this.sink[k] = sink;
   }
 
   /** Returns the strongest wall impulse this step (for sound / shake). */
@@ -228,30 +238,35 @@ export class Player {
       const s = pr.s + dx * sh + dz * ch;
       // Off the carriageway, a slip road (or the overpass, coming from up there) exactly as drawn under this wheel.
       this.paved[k] = Math.abs(u) > hw ? world.highway?.layout.pavedHeight(s, u, this.y) ?? null : null;
-      const [g, d, sink] = this.surface(s, u, wet, this.paved[k] !== null);
-      ph.grip[k] = g;
-      ph.drag[k] = d;
-      this.sink[k] = sink;
+      this.surface(road, k, s, u, wet, this.paved[k] !== null);
     }
 
     // Ground under each wheel: the road surface (slope + banking) where the
     // wheel is on the paved band, otherwise the exact facets of the terrain
     // mesh. The body sits on the plane through the four contact points.
+    // The kerbs' relief is not part of that plane: it pushes each wheel up
+    // through its tyre and suspension (CarPhysics.relief), ridges included
+    // as far as this step rate can follow them.
     const t = world.terrain;
     t.gridStep = TILE / world.quality.tileRes;
     const bank = road.bank(pr.s);
     const roadSlope = road.slope(pr.s);
+    const feel = this.feel;
+    feel.speed = ph.vx;
+    feel.rate = 1 / dt;
     for (let k = 0; k < 4; k++) {
       const w = ph.wheels[k];
       const dx = w.wx - ph.x;
       const dz = w.wz - ph.z;
       const u = pr.u + dx * ch - dz * sh;
       const paved = this.paved[k];
+      ph.relief[k] = 0;
       if (paved !== null) this.ground[k] = paved;
       else if (Math.abs(u) <= hw) {
         const along = dx * sh + dz * ch;
-        // Kerbs stand proud and shoulders sit a little lower, as the road mesh draws them.
-        this.ground[k] = pr.y + roadSlope * along + bank * u + road.surfaceDy(u);
+        // Shoulders sit a little lower, as the road mesh draws them; kerbs stand proud.
+        this.ground[k] = pr.y + roadSlope * along + bank * u + road.shoulderDy(u);
+        ph.relief[k] = road.kerbDy(pr.s + along, u, feel);
       } else this.ground[k] = t.surfaceAt(w.wx, w.wz);
       this.ground[k] -= this.sink[k];
     }
@@ -275,7 +290,7 @@ export class Player {
     const ys = [T / 2, -T / 2, T / 2, -T / 2];
     for (let i = 0; i < 4; i++) {
       const plane = this.y + slope * xs[i] + side * ys[i];
-      this.wheelDrop[i] = clamp(g[i] - plane, -0.15, 0.15);
+      this.wheelDrop[i] = clamp(g[i] + ph.wheelRise[i] - plane, -0.15, 0.15);
     }
     // Vertical curvature (crests and dips) from the smooth ground, not the facets.
     if (Math.abs(pr.u) <= hw) {

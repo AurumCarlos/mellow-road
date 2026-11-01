@@ -2,11 +2,11 @@ import { fbm1 } from '../core/rng';
 import { clamp, smoothstep, wrapAngle } from '../core/math';
 import type { RoadParams } from '../modes/types';
 import type { CircuitLap } from './circuit';
+import { KERB_TYPES, KERB_WIDTH, kerbCuts, kerbHeight, ruleKerb, type KerbFeel, type KerbType, type KerbZone } from './kerbs';
 
 /** Distance between centreline samples (m). */
 export const DS = 2;
-/** Height of the kerbs and of the shoulders above the road plane (the strips of roadMesh's profile). */
-export const KERB_DY = 0.05;
+/** Height of the shoulders below the road plane (the outer strips of roadMesh's profile). */
 export const SHOULDER_DY = -0.02;
 const CELL = 32;
 
@@ -58,6 +58,10 @@ export class RoadPath {
   private base = 0;
   private grid = new Map<number, number[]>();
   private boxTmp: number[] = [];
+  /** Kerbs laid by hand (trackside data), over the rules. */
+  private kerbZones: readonly KerbZone[] = [];
+  /** Circuits: kerb of each lap sample, left then right (0 none, else 1 + index in KERB_TYPES), filled on demand. */
+  private kerbCache: Int8Array | null = null;
 
   constructor(
     readonly seed: number,
@@ -94,15 +98,91 @@ export class RoadPath {
   }
   /** Distance from centreline to the outer edge of the shoulder. */
   get halfWidth(): number {
-    return this.params.width / 2 + this.params.shoulder + (this.params.kerbs ? 1.2 : 0);
+    return this.params.width / 2 + this.params.shoulder + (this.params.kerbs ? KERB_WIDTH : 0);
   }
 
-  /** Height of the drawn strip at u above the road plane: kerbs stand proud, shoulders sit a little lower. */
-  surfaceDy(u: number): number {
+  /** Kerbs laid by hand (the circuit's trackside data): they replace the rules over their stretch. */
+  setKerbZones(zones: readonly KerbZone[]): void {
+    this.kerbZones = zones;
+    this.kerbCache = null;
+  }
+
+  /**
+   * Which kerb lines sample i on `side` (+1 left, −1 right), or null where
+   * the band beside the asphalt is a flat tarmac strip (the straights). The
+   * one decision the road mesh paints and the wheels feel: a kerb laid by
+   * hand there, else the rules (ruleKerb) through corners.
+   */
+  kerbAt(i: number, side: 1 | -1): KerbType | null {
+    if (!this.params.kerbs) return null;
+    if (!this.loop) {
+      // The endless road has kerbs all along: inside of the bend is the side it curves towards.
+      const k = this.curvature(i * DS);
+      return ruleKerb(k === 0 || Math.sign(k) === side);
+    }
+    const n = this.loop.n;
+    if (!this.kerbCache) this.kerbCache = new Int8Array(n * 2).fill(-1);
+    const m = this.wrap(i);
+    const slot = m * 2 + (side > 0 ? 0 : 1);
+    let code = this.kerbCache[slot];
+    if (code < 0) {
+      code = 0;
+      const s = m * DS;
+      const zone = this.kerbZones.find((z) => z.side === side && s >= z.s0 && s < z.s1);
+      if (zone) code = 1 + KERB_TYPES.indexOf(zone.type);
+      else {
+        const turn = this.cornerSide(m);
+        if (turn !== 0) code = 1 + KERB_TYPES.indexOf(ruleKerb(turn === side));
+      }
+      this.kerbCache[slot] = code;
+    }
+    return code === 0 ? null : KERB_TYPES[code - 1];
+  }
+
+  /**
+   * Height of a kerb above the road plane at (s, u), 0 off the kerbs.
+   * Where one sample's kerb differs from the next (a kerb starts or ends),
+   * it follows the very triangles of the road mesh between them. Without
+   * `feel`: the profile as drawn (ridges averaged along the track); with it,
+   * as that wheel feels it (see kerbHeight).
+   */
+  kerbDy(s: number, u: number, feel?: KerbFeel): number {
     const p = this.params;
-    const a = Math.abs(u);
-    if (a <= p.width / 2) return 0;
-    return p.kerbs && a <= p.width / 2 + 1.2 ? KERB_DY : SHOULDER_DY;
+    if (!p.kerbs) return 0;
+    let into = Math.abs(u) - p.width / 2;
+    // A hair of tolerance: the mesh asks exactly at the band's edges.
+    if (into < -1e-6 || into > KERB_WIDTH + 1e-6) return 0;
+    into = Math.min(Math.max(into, 0), KERB_WIDTH);
+    const side = u < 0 ? -1 : 1;
+    const f = s / DS;
+    const i = Math.floor(f);
+    const a = this.kerbAt(i, side);
+    const b = this.kerbAt(i + 1, side);
+    if (a === b) return a ? kerbHeight(a, s, into, feel) : 0;
+    // The mesh's quad around (s, u): corners p (sample i) and q (i + 1) at the cuts n0 < n1 around `into`,
+    // split along its diagonal from (i, outer… inner) as GeomBuilder.quad does (see kerbQuads).
+    const cuts = kerbCuts(a, b);
+    let k = 0;
+    while (k < cuts.length - 2 && into > cuts[k + 1]) k++;
+    const n0 = cuts[k], n1 = cuts[k + 1];
+    const h = (t: KerbType | null, n: number) => (t ? kerbHeight(t, s, n, feel) : 0);
+    // Corner 0 is the quad's smaller signed u: the inner cut on the left, the outer one on the right.
+    const [c0, c1] = side > 0 ? [n0, n1] : [n1, n0];
+    const w = (into - c0) / (c1 - c0);
+    const t = f - i;
+    const pa = h(a, c0), pb = h(a, c1), qa = h(b, c0), qb = h(b, c1);
+    return t + w <= 1 ? pa + t * (qa - pa) + w * (pb - pa) : qb + (1 - t) * (pb - qb) + (1 - w) * (qa - qb);
+  }
+
+  /** Height of the shoulder strips below the road plane at u (0 on the asphalt and the kerb band). */
+  shoulderDy(u: number): number {
+    const p = this.params;
+    return Math.abs(u) <= p.width / 2 + (p.kerbs ? KERB_WIDTH : 0) ? 0 : SHOULDER_DY;
+  }
+
+  /** Height of the drawn surface at (s, u) above the road plane: kerbs stand proud, shoulders sit a little lower. */
+  surfaceDy(s: number, u: number): number {
+    return this.shoulderDy(u) + this.kerbDy(s, u);
   }
 
   /** Raw curvature from noise; straights appear where |noise| is below the dead-zone. */
@@ -205,16 +285,29 @@ export class RoadPath {
     return b[this.wrap(i)] + (b[this.wrap(i + 1)] - b[this.wrap(i)]) * (f - i);
   }
 
-  /** Whether sample i sits in a corner (circuits only paint kerbs there). */
+  /** Whether sample i sits in a corner (circuits only lay kerbs there). */
   isCorner(i: number): boolean {
-    if (!this.loop) return true;
-    const k = this.loop.kappa;
-    const n = this.loop.n;
+    return !this.loop || this.cornerSide(i) !== 0;
+  }
+
+  /**
+   * Circuits: the side sample i's corner turns towards (+1 left, −1 right),
+   * 0 on a straight. Looks a little ahead and behind so kerbs cover corner
+   * entry and exit; the nearest tight sample decides, so each half of a
+   * chicane has its own inside.
+   */
+  private cornerSide(i: number): number {
+    const k = this.loop!.kappa;
+    const n = this.loop!.n;
     const m = this.wrap(i);
-    // Look a little ahead and behind so kerbs cover corner entry and exit.
     const tight = 1 / (this.params.kerbRadius ?? 260);
-    for (let d = -12; d <= 12; d += 4) if (Math.abs(k[(m + d + n) % n]) > tight) return true;
-    return false;
+    for (let d = 0; d <= 12; d += 4) {
+      const ahead = k[(m + d) % n];
+      const behind = k[(m - d + n) % n];
+      const best = Math.abs(ahead) >= Math.abs(behind) ? ahead : behind;
+      if (Math.abs(best) > tight) return Math.sign(best);
+    }
+    return 0;
   }
 
   /**

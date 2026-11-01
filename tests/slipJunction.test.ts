@@ -76,7 +76,7 @@ function survey(gridStep: number, near = 1560) {
     const grip = a <= W || paved !== null ? 1 : a <= half ? 0.95 : 0.6;
     let ground: number;
     if (paved !== null) ground = paved;
-    else if (a <= half) ground = road.sample(s).y + road.surfaceDy(u);
+    else if (a <= half) ground = road.sample(s).y + road.surfaceDy(s, u);
     else {
       const p = road.toWorld(s, u);
       ground = terrain.surfaceAt(p.x, p.z);
@@ -246,7 +246,7 @@ describe('slip road junctions', () => {
       if (p.step(dt, ctl, { abs: true, autoGear: true, help: 0 }, world, 1) > 0) hits++;
       const { s, u } = p.proj;
       // The ground under the car's centre, as drawn (the survey above checks drawn = physics).
-      const ground = Math.abs(u) > road.halfWidth ? L.pavedHeight(s, u, p.y) : road.sample(s).y + road.surfaceDy(u);
+      const ground = Math.abs(u) > road.halfWidth ? L.pavedHeight(s, u, p.y) : road.sample(s).y + road.surfaceDy(s, u);
       expect(ground, `nothing under the car at s = j${(s - j.s).toFixed(1)}, u = ${u.toFixed(2)}`).not.toBeNull();
       // (The first steps only find where the wheels are.)
       if (k > 2) worst = Math.max(worst, Math.abs(p.y - ground!));
