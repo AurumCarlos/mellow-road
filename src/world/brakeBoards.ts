@@ -1,3 +1,4 @@
+import { BARRIER_DEPTH, runOffsetAt, type BarrierSet } from './barriers';
 import { DS, type RoadPath } from './road';
 import type { RacingLine } from './racingLine';
 import { clear, railOffset, type TracksideSpot } from './trackside';
@@ -5,6 +6,8 @@ import { clear, railOffset, type TracksideSpot } from './trackside';
 /** A brake marker board: how far it stands before the turn-in point of the corner ahead. */
 export interface BrakeBoard extends TracksideSpot {
   distance: 150 | 100 | 50;
+  /** Signed offset of the panel's centre when it is not boardOffset's: moved behind a barrier (behindBarriers). */
+  u?: number;
 }
 
 /** Board distances before the turn-in point (m). */
@@ -88,4 +91,33 @@ export function brakeBoards(road: RoadPath, line: RacingLine): BrakeBoard[] {
     }
   }
   return boards.sort((a, b) => a.s - b.s);
+}
+
+/**
+ * Boards that a barrier of the circuit's data would cut through (a catch
+ * fence, a wall under the post) move just behind it, their inner edge on
+ * its back face, like the boards of the street circuits on their fences.
+ * The others stay put.
+ */
+export function behindBarriers(road: RoadPath, boards: readonly BrakeBoard[], set: BarrierSet): BrakeBoard[] {
+  return boards.map((b) => {
+    let inner = Math.abs(b.u ?? boardOffset(road, b.side)) - BOARD_WIDTH / 2;
+    // Barriers further out may now be in the way: look again until none is.
+    for (let moved = true; moved; ) {
+      moved = false;
+      for (const run of set.runs) {
+        if (run.side !== b.side) continue;
+        const u = runOffsetAt(run, b.s);
+        if (u === null) continue;
+        const half = BARRIER_DEPTH[run.kind] / 2;
+        const a = Math.abs(u);
+        if (a + half > inner && a - half < inner + BOARD_WIDTH) {
+          inner = a + half;
+          moved = true;
+        }
+      }
+    }
+    const u = b.side * (inner + BOARD_WIDTH / 2);
+    return u === (b.u ?? boardOffset(road, b.side)) ? b : { ...b, u };
+  });
 }

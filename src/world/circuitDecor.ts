@@ -4,6 +4,22 @@ import { GeomBuilder } from './geom';
 import { DS, type RoadPath } from './road';
 import type { Terrain } from './terrain';
 import { clear } from './trackside';
+import type { Footprint } from './tracksideData';
+
+/** Samples of the start straight the generic grandstand and pit garages line. */
+const START_STRAIGHT = [-110, 40] as const;
+/** A real grandstand counts as being along the straight within this distance of it (m). */
+const STAND_REACH = 80;
+
+/** Whether any footprint point lies within STAND_REACH of the centreline between samples i0 and i1. */
+function standsNear(road: RoadPath, stands: readonly Footprint[], i0: number, i1: number): boolean {
+  for (const f of stands) {
+    for (let k = 0; k < f.pts.length; k += 2) {
+      for (let i = i0; i <= i1; i++) if (Math.hypot(road.x(i) - f.pts[k], road.z(i) - f.pts[k + 1]) < STAND_REACH) return true;
+    }
+  }
+  return false;
+}
 
 /** Box aligned with heading h (forward = (sin h, cos h)), centred at (x, y, z). */
 function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along: number, across: number, height: number, color: number): void {
@@ -27,7 +43,7 @@ function obox(g: GeomBuilder, x: number, y: number, z: number, h: number, along:
  * 3, 2 or 1 slanted black bars (150, 100, 50 m), readable without a texture.
  */
 function brakeBoard(g: GeomBuilder, road: RoadPath, terrain: Terrain, b: BrakeBoard): void {
-  const u = boardOffset(road, b.side);
+  const u = b.u ?? boardOffset(road, b.side);
   const q = road.toWorld(b.s, u);
   const ground = terrain.heightAt(q.x, q.z);
   // Bottom edge clear above the barrier, and above the cockpit's sides in the F1's eye line.
@@ -56,10 +72,19 @@ function brakeBoard(g: GeomBuilder, road: RoadPath, terrain: Terrain, b: BrakeBo
 
 /**
  * Static trackside dressing for a circuit: start/finish gantry, a main
- * grandstand and pit building along the start straight, brake marker boards
- * (placements from `brakeBoards`), and pillars under raised sections.
+ * grandstand (unless the circuit's data has its real ones there) and pit
+ * building along the start straight, brake marker boards (placements from
+ * `brakeBoards`), and pillars under raised sections.
+ *
+ * @param realStands footprints of the circuit's real grandstands (trackside data), if any
  */
-export function buildCircuitDecor(road: RoadPath, terrain: Terrain, mat: THREE.Material, boards: readonly BrakeBoard[] = []): { group: THREE.Group; dispose(): void } {
+export function buildCircuitDecor(
+  road: RoadPath,
+  terrain: Terrain,
+  mat: THREE.Material,
+  boards: readonly BrakeBoard[] = [],
+  realStands: readonly Footprint[] = [],
+): { group: THREE.Group; dispose(): void } {
   const g = new GeomBuilder();
   const p = road.params;
   const edge = road.halfWidth;
@@ -76,13 +101,14 @@ export function buildCircuitDecor(road: RoadPath, terrain: Terrain, mat: THREE.M
   }
 
   // Grandstand (right side) and pit garages (left side) along the start straight.
-  for (let i = -110; i <= 40; i += 3) {
+  const generic = !standsNear(road, realStands, START_STRAIGHT[0], START_STRAIGHT[1]);
+  for (let i = START_STRAIGHT[0]; i <= START_STRAIGHT[1]; i += 3) {
     const q = road.sample(i * DS);
     if (Math.abs(road.curvature(i * DS)) > 1 / 400) continue;
     const lx = Math.cos(q.h), lz = -Math.sin(q.h);
     const stand = -(edge + 4);
     const sx = q.x + lx * stand, sz = q.z + lz * stand;
-    if (clear(road, sx, sz, i, edge + 6)) {
+    if (generic && clear(road, sx, sz, i, edge + 6)) {
       for (let step = 0; step < 5; step++) {
         const u = stand - 1 - step * 1.2;
         const hgt = 1.2 + step * 1.1;
