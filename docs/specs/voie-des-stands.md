@@ -17,12 +17,18 @@ Hors périmètre : adversaires et vraies courses (donc pas de stratégie d'arrê
 
 ## 2. Ce qui existe déjà
 
-- **Le tracé de la voie des stands**, extrait d'OSM pour **27 circuits sur 40** (`PitLane` dans `src/world/tracksideData.ts` : `entryS`, `exitS`, ligne centrale en mètres monde, côté).
-  - Il manque pour Monaco, Albert Park, Autriche, Shanghai, Hungaroring, Montréal, Mugello, Sotchi, Djeddah, Buenos Aires, Jacarepaguá, Magny-Cours et Madring (voir §2 bis).
-  - L'emplacement des garages (`boxS`) n'est presque jamais connu.
+État au 01/11/2026, après la session 1 du §7 (voie et règles).
+
+- **Le tracé**, pour **36 circuits sur 40** (`PitLane` dans `src/world/tracksideData.ts`, `source: 'manual' | 'osm' | 'osm-shape'`, détection dans `scripts/pitLane.ts`). Sans voie : Albert Park, Jacarepaguá, Madring, Sotchi. L'emplacement des garages (`boxS`) n'est presque jamais connu.
+- **La voie en jeu** (`src/world/pitLane.ts`, pur ; rendu `src/world/pitLaneMesh.ts`) pour **26 circuits**. Désactivées, avec la raison affichée par le mode développeur et listée par le test de données : Montréal, Shanghai, Djeddah (`osm-shape`, à valider à l'œil) ; Spa (revient en arrière le long de la piste après La Source), Magny-Cours (se replie à l'intérieur d'un virage), Bakou (sur la piste), Marina Bay (trop près de la piste pour un mur), Yas Marina et Paul Ricard (croisent la piste), Indianapolis (l'entrée s'arrête à 20 m de la piste).
+  - Couloir d'une rangée par échantillon du tour (2 m), voie rapide 6 m + voie de travail 5 m le long des garages (Monaco 5 + 3,5 m), raccordée par `CorridorJoin`, au niveau de l'accotement. La physique lit les triangles dessinés. Là où les coordonnées de piste ne tiennent pas (voie qui coupe l'intérieur d'un virage serré : Antony Noghes à Monaco, virage 1 à Austin), la voie suit sa propre ligne centrale.
+  - Mur des stands (données de barrière, collisions) ; sur circuit urbain, le mur de la route s'ouvre sur la bouche de la voie et 8 m de part et d'autre.
+  - Lignes blanches d'entrée et de sortie, zone limitée (80 km/h, 60 à Monaco), limiteur (L), excès de vitesse et lignes coupées invalident le tour ; la voie n'invalide pas le tour.
+  - Emplacements le long des garages (`slots`, celui du milieu marqué au sol), façades de garages à la place des boîtes grises, panneaux de vitesse.
+  - Pas de vibreur là où la voie rejoint la piste ; terrain, arbres, décor de Monaco tenus à l'écart de la voie.
+- **Le mode développeur** (touche `, ² en AZERTY) : `s`, `u`, sol et source sous la voiture, copie d'une ligne de zone (K), enregistrement d'une voie en roulant (P), copie de la voie du circuit en `manual` (O). `scripts/build-trackside.ts` lit dans les fichiers manuels la voie des stands et les vibreurs (`kerbs`), qui l'emportent sur OSM et sur les règles.
 - **Les pneus** : `Player.fitTyres(compound)` monte un jeu neuf sortant des couvertures ; l'usure suit `RaceRules`.
-- **Un précédent de « couloir » hors de la route principale** : les bretelles d'autoroute (`HighwayLayout.rampHeight(s, u)`), que `Player` traite comme de l'asphalte et dont le sol suit sa propre hauteur.
-- **Le chrono** invalide le tour quand `|u|` dépasse le bord de la zone asphaltée (`lapStep` dans `src/game.ts`).
+- **Reste pour la session 2** : la machine à états de l'arrêt (à côté du `TyreSet`, `Player.pit` garde déjà l'état des règles), les stands automatiques, le changement de pneus, le HUD de l'arrêt et le son.
 
 ## 2 bis. Circuits dont on ne connaît pas la voie des stands
 

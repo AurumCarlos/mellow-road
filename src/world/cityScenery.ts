@@ -167,8 +167,19 @@ function palmGeometry(): THREE.BufferGeometry {
   return mergeColoured(parts);
 }
 
-/** Builds buildings, the tunnel roof, pools, piers, moored yachts and palms. */
-export function buildCity(road: RoadPath, terrain: Terrain, data: CityData, mat: THREE.Material, shadows: boolean): { group: THREE.Group; dispose(): void } {
+/**
+ * Builds buildings, the tunnel roof, pools, piers, moored yachts and palms.
+ *
+ * @param keepOut where nothing may stand besides the track (the pit lane and its garages): true when (x, z) is within `margin` of it
+ */
+export function buildCity(
+  road: RoadPath,
+  terrain: Terrain,
+  data: CityData,
+  mat: THREE.Material,
+  shadows: boolean,
+  keepOut: (x: number, z: number, margin: number) => boolean = () => false,
+): { group: THREE.Group; dispose(): void } {
   const group = new THREE.Group();
   const geos: THREE.BufferGeometry[] = [];
   const disposables: { dispose(): void }[] = [];
@@ -324,6 +335,9 @@ export function buildCity(road: RoadPath, terrain: Terrain, data: CityData, mat:
       }
       const x1 = ring[(2 * k + 2) % ring.length], z1 = ring[(2 * k + 3) % ring.length];
       area += x * z1 - x1 * z;
+      // Never over the pit lane: its outline walked every 2 m.
+      const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x, z1 - z) / 2));
+      for (let t = 0; t < steps && !blocked; t++) blocked = keepOut(x + ((x1 - x) * t) / steps, z + ((z1 - z) * t) / steps, 0.5);
     }
     if (blocked) continue;
     // Walls need a clockwise ring (in x–z) to face outwards with GeomBuilder's winding.
@@ -466,6 +480,7 @@ export function buildCity(road: RoadPath, terrain: Terrain, data: CityData, mat:
       if (!wet(px, pz) || !wet(px + ox * len * 0.5, pz + oz * len * 0.5) || !wet(px - ox * len * 0.45, pz - oz * len * 0.45)) return;
       const pr = at(px, pz);
       if (pr && Math.abs(pr.u) < hw + 6) return;
+      if (keepOut(px, pz, len / 2 + 2)) return;
       yacht(px, pz, ox, oz, len);
     };
     for (const pier of data.piers) {
@@ -515,7 +530,7 @@ export function buildCity(road: RoadPath, terrain: Terrain, data: CityData, mat:
     const x = data.trees[k], z = data.trees[k + 1];
     const pr = at(x, z);
     // Fronds spread about 4 m: keep them clear of the track and the chase camera.
-    if (pr && Math.abs(pr.u) < hw + 5) continue;
+    if ((pr && Math.abs(pr.u) < hw + 5) || keepOut(x, z, 5)) continue;
     const s = 0.8 + rng() * 0.6;
     mtx.compose(new THREE.Vector3(x, terrain.heightAt(x, z) - 0.1, z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rng() * 6.28), new THREE.Vector3(s, s, s));
     list.push(mtx.clone());

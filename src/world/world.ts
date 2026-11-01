@@ -10,9 +10,11 @@ import { buildCircuitDecor } from './circuitDecor';
 import { buildCity, loadCity, loadedCity, seaTest, type CityData } from './cityScenery';
 import type { CircuitData } from './circuitData';
 import { Highway } from './highway';
+import { pitLaneFor, withPitLane, type PitLaneLayout, type PitStatus } from './pitLane';
+import { buildPitLaneMesh, PIT_ASPHALT, type PitLaneMesh } from './pitLaneMesh';
 import { computeRacingLine } from './racingLine';
 import { DS, RoadPath } from './road';
-import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadMaterials } from './roadMesh';
+import { buildRoadChunk, CHUNK_SAMPLES, type RoadChunk, type RoadHooks, type RoadMaterials } from './roadMesh';
 import { buildTile, createPropGeometries, TILE, type PropGeometries, type SceneryMaterials, type Tile } from './scenery';
 import { Terrain } from './terrain';
 import { loadedTrackside, loadTrackside, type TracksideData } from './tracksideData';
@@ -63,6 +65,18 @@ export class World {
    */
   barriers: BarrierSet | null = null;
   private barrierMesh: BarrierMesh | null = null;
+  /**
+   * The circuit's pit lane in play (simulation: surface, walls, lines, speed
+   * limit), null on the endless road, on a circuit without one or with one
+   * turned down (pitStatus says why), and until the data has arrived.
+   */
+  pitLane: PitLaneLayout | null = null;
+  /** What became of the data's pit lane; null until the data has arrived (and on the endless road). */
+  pitStatus: PitStatus | null = null;
+  private pitMesh: PitLaneMesh | null = null;
+  private cityData: CityData | null = null;
+  /** Whether the city was laid out knowing the pit lane (else it is redone when the lane comes). */
+  private cityKnowsPit = false;
   /** Brake marker boards, as placed from the F1's racing line (before the trackside data moves any). */
   private boards: BrakeBoard[] = [];
   /** Trackside surfaces painted on the ground (gravel, run-offs…). */
@@ -105,12 +119,19 @@ export class World {
       // Brake boards are placed from the F1's speed profile, whatever car is driven.
       this.boards = brakeBoards(this.road, computeRacingLine(this.road, f1.car));
       if (circuit) {
+        // The pit lane first when its data is already there: the city keeps off it from the start.
+        const ready = loadedTrackside(circuit.id);
+        if (ready) this.preparePit(ready);
         // Not preloaded yet: the city comes when it arrives, and the terrain is redone for its coastline.
         this.onLoad(loadedCity(circuit.id), loadCity(circuit.id), (data, late) => {
           this.addCity(data);
           if (late) this.rebuild(this.quality);
         });
-        this.onLoad(loadedTrackside(circuit.id), loadTrackside(circuit.id), (data) => this.addTrackside(data));
+        this.onLoad(loadedTrackside(circuit.id), loadTrackside(circuit.id), (data, late) => {
+          this.addTrackside(data);
+          // The ground under the pit lane changed: the terrain tiles already built follow.
+          if (late && this.pitLane) this.rebuild(this.quality);
+        });
       }
       if (!this.decor) this.buildDecor();
     }
@@ -123,8 +144,17 @@ export class World {
       chunk.dispose();
     }
     this.chunks.clear();
+    const pit = this.pitLane;
+    const hooks: RoadHooks = pit
+      ? {
+          railGap: (i, side) => pit.wallGap(i, side),
+          corridor: (i, side) => (side === pit.side ? pit.segment(i) : null),
+          corridorColor: PIT_ASPHALT,
+          keepClear: (i, u) => pit.coversAt(i * DS, u, 1),
+        }
+      : {};
     for (let c = 0; c < Math.ceil(this.road.loop!.n / CHUNK_SAMPLES); c++) {
-      const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side));
+      const chunk = buildRoadChunk(this.road, c, this.roadMats, (i, side) => this.skirtDepth(i, side), hooks);
       this.chunks.set(c, chunk);
       this.group.add(chunk.group);
     }
@@ -138,7 +168,7 @@ export class World {
     }
     const set = this.barriers;
     const boards = set ? behindBarriers(this.road, this.boards, set) : this.boards;
-    this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards, set?.stands);
+    this.decor = buildCircuitDecor(this.road, this.terrain, this.sceneryMats.props, boards, set?.stands, this.pitLane);
     this.group.add(this.decor.group);
   }
 
@@ -158,17 +188,43 @@ export class World {
    * The circuit's trackside data: the physics reads it from now on (surfaces,
    * barriers), the ground shows its surfaces, the barriers and stands rise.
    */
+  /**
+   * Decides the circuit's pit lane from its data (once): the track loses its
+   * kerbs where the lane meets it, the terrain makes it a bed.
+   */
+  private preparePit(data: TracksideData): void {
+    if (this.pitStatus) return;
+    this.pitStatus = pitLaneFor(this.road, data);
+    const pit = this.pitStatus.state === 'active' ? this.pitStatus.lane : null;
+    this.pitLane = pit;
+    if (!pit) return;
+    this.road.setKerbFree(pit.side, pit.kerbFreeSamples());
+    this.terrain.shape = (p, v) => pit.shapeTerrain(p, v);
+    this.terrain.clearance = (p) => pit.clearance(p);
+    this.terrain.extraReach = Math.max(0, pit.reach + 40 - this.terrain.flatWidth - 60);
+    this.terrain.reshaped();
+  }
+
   private addTrackside(data: TracksideData): void {
+    this.preparePit(data);
+    const pit = this.pitLane;
+    // The lane takes its ground from the data: zones, barriers and stands make way for it.
+    if (pit) data = withPitLane(data, pit);
     this.trackside = data;
-    if (data.kerbs?.length) {
-      // Kerbs laid by hand: the road mesh shows them, the wheels feel them.
-      this.road.setKerbZones(data.kerbs);
-      this.buildLapChunks();
-    }
-    this.barriers = buildBarrierSet(this.road, data);
+    // Kerbs laid by hand: the road mesh shows them, the wheels feel them.
+    if (data.kerbs?.length) this.road.setKerbZones(data.kerbs);
+    if (data.kerbs?.length || pit) this.buildLapChunks();
+    const garages = pit?.garages ?? [];
+    this.barriers = buildBarrierSet(this.road, data, garages);
     this.buildTracksideGround();
     this.barrierMesh = buildBarrierMesh(this.road, this.terrain, this.barriers, { solid: this.sceneryMats.props, fence: this.roadMats.fence }, this.quality.shadows);
     this.group.add(this.barrierMesh.group);
+    if (pit) {
+      this.pitMesh = buildPitLaneMesh(pit, this.terrain, garages, { surface: this.roadMats.surface, props: this.sceneryMats.props }, this.quality.shadows);
+      this.group.add(this.pitMesh.group);
+      // The city came first: it makes room for the lane now.
+      if (this.cityData && !this.cityKnowsPit) this.addCity(this.cityData);
+    }
     this.buildDecor();
   }
 
@@ -196,8 +252,16 @@ export class World {
   }
 
   private addCity(data: CityData): void {
+    if (this.city) {
+      this.group.remove(this.city.group);
+      this.city.dispose();
+    }
+    this.cityData = data;
     if (data.coast.length) this.terrain.sea = seaTest(data.coast);
-    this.city = buildCity(this.road, this.terrain, data, this.sceneryMats.props, this.quality.shadows);
+    const pit = this.pitLane;
+    const keepOut = pit ? (x: number, z: number, margin: number) => pit.covers(x, z, margin) : undefined;
+    this.city = buildCity(this.road, this.terrain, data, this.sceneryMats.props, this.quality.shadows, keepOut);
+    this.cityKnowsPit = this.pitStatus !== null;
     this.group.add(this.city.group);
   }
 
@@ -336,6 +400,7 @@ export class World {
     this.city?.dispose();
     this.tracksideGround?.dispose();
     this.barrierMesh?.dispose();
+    this.pitMesh?.dispose();
     this.highway?.dispose();
     this.disposed = true;
     this.chunks.clear();

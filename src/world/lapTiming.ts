@@ -59,9 +59,10 @@ export class LapTiming {
     this.timer.invalidate();
   }
 
-  step(dt: number, sPrev: number, s: number, pose: GhostPose): TimingEvents {
+  /** @param leap s may jump this step (LapTimer.update): the car is in the pit lane. */
+  step(dt: number, sPrev: number, s: number, pose: GhostPose, leap = false): TimingEvents {
     const timer = this.timer;
-    const ev: TimingEvents = { lap: timer.update(dt, sPrev, s), sectorRecord: false, reference: false };
+    const ev: TimingEvents = { lap: timer.update(dt, sPrev, s, leap), sectorRecord: false, reference: false };
     this.s = s;
     if (ev.lap) {
       const time = timer.last!;

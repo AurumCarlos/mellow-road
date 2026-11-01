@@ -7,6 +7,12 @@ export type Action =
   | 'shiftUp'
   | 'shiftDown'
   | 'hud'
+  | 'limiter'
+  // Developer tools (docs/specs/bord-de-piste.md §6): overlay, zone corner, pit lane recording, pit lane copy
+  | 'dev'
+  | 'devZone'
+  | 'devRecord'
+  | 'devPitCopy'
   // UI navigation (menus, settings panel)
   | 'up'
   | 'down'
@@ -22,11 +28,18 @@ const KEY_ACTIONS: Record<string, Action> = {
   KeyE: 'shiftUp',
   KeyQ: 'shiftDown',
   KeyH: 'hud',
+  KeyL: 'limiter',
+  // The key left of 1 (² on AZERTY keyboards).
+  Backquote: 'dev',
+  KeyK: 'devZone',
+  KeyP: 'devRecord',
+  KeyO: 'devPitCopy',
 };
 
 /**
  * Standard gamepad layout (Xbox naming): 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB,
- * 6 LT, 7 RT, 8 Back/View, 9 Start/Menu, 12–15 D-pad up/down/left/right.
+ * 6 LT, 7 RT, 8 Back/View, 9 Start/Menu, 10 left stick press, 12–15 D-pad
+ * up/down/left/right.
  * Some buttons carry two meanings; the game picks one by context
  * (A = handbrake while driving, confirm in menus; B = reset / back).
  */
@@ -38,6 +51,7 @@ const PAD_ACTIONS: [number, Action[]][] = [
   [5, ['shiftUp']],
   [8, ['hud']],
   [9, ['settings']],
+  [10, ['limiter']],
 ];
 
 const NAV: Action[] = ['up', 'down', 'left', 'right'];

@@ -193,12 +193,17 @@ const wrapS = (data: TracksideData, s: number): number => ((s % data.length) + d
  * s may be any arc length: laps are wrapped.
  */
 export function surfaceAt(data: TracksideData, s: number, u: number): Surface | null {
+  return zoneAt(data, s, u)?.surface ?? null;
+}
+
+/** The zone at (s, u) (u signed), or null: surfaceAt with where it comes from. */
+export function zoneAt(data: TracksideData, s: number, u: number): SurfaceZone | null {
   const ix = indexOf(data);
   const w = wrapS(data, s);
   const sd = side(u);
   const a = Math.abs(u);
   for (const z of ix.zones[Math.min(ix.cells - 1, Math.floor(w / CELL))]) {
-    if (z.side === sd && w >= z.s0 && w < z.s1 && a >= z.u0 && a < z.u1) return z.surface;
+    if (z.side === sd && w >= z.s0 && w < z.s1 && a >= z.u0 && a < z.u1) return z;
   }
   return null;
 }

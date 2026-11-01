@@ -62,6 +62,8 @@ export class RoadPath {
   private kerbZones: readonly KerbZone[] = [];
   /** Circuits: kerb of each lap sample, left then right (0 none, else 1 + index in KERB_TYPES), filled on demand. */
   private kerbCache: Int8Array | null = null;
+  /** Lap samples (×2, + 1 on the right) where no kerb may be: the pit lane meets the track there. */
+  private kerbFree = new Set<number>();
 
   constructor(
     readonly seed: number,
@@ -108,6 +110,16 @@ export class RoadPath {
   }
 
   /**
+   * No kerb at these lap samples on `side`, whatever the rules or the data
+   * say: a flat strip where the pit lane leaves or joins the track, so
+   * nothing stands across its entry or exit.
+   */
+  setKerbFree(side: 1 | -1, samples: Iterable<number>): void {
+    for (const m of samples) this.kerbFree.add(this.wrap(m) * 2 + (side > 0 ? 0 : 1));
+    this.kerbCache = null;
+  }
+
+  /**
    * Which kerb lines sample i on `side` (+1 left, −1 right), or null where
    * the band beside the asphalt is a flat tarmac strip (the straights). The
    * one decision the road mesh paints and the wheels feel: a kerb laid by
@@ -128,6 +140,10 @@ export class RoadPath {
     if (code < 0) {
       code = 0;
       const s = m * DS;
+      if (this.kerbFree.has(slot)) {
+        this.kerbCache[slot] = 0;
+        return null;
+      }
       const zone = this.kerbZones.find((z) => z.side === side && s >= z.s0 && s < z.s1);
       if (zone) code = 1 + KERB_TYPES.indexOf(zone.type);
       else {

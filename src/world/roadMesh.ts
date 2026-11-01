@@ -12,6 +12,8 @@ interface Strip {
   u1: number;
   dy: number;
   color: (i: number) => number | THREE.Color;
+  /** The shoulder strip on this side (a side corridor may take part of it). */
+  shoulder?: 1 | -1;
 }
 
 const WHITE = 0xe9e6dc;
@@ -30,7 +32,7 @@ function buildProfile(road: RoadPath): Strip[] {
   const asphalt = (i: number) => (hash1(seed, i >> 2) > 0.5 ? asphaltA : asphaltB);
   const shoulder = () => p.colors.shoulder;
   const strips: Strip[] = [];
-  const add = (u0: number, u1: number, color: Strip['color'], dy = 0) => strips.push({ u0, u1, dy, color });
+  const add = (u0: number, u1: number, color: Strip['color'], dy = 0, shoulder?: 1 | -1) => strips.push({ u0, u1, dy, color, shoulder });
 
   let edge = W;
   if (p.markings === 'f1') {
@@ -62,8 +64,8 @@ function buildProfile(road: RoadPath): Strip[] {
   }
   // The kerb bands are drawn apart (kerbQuads): their profile changes along the track.
   if (p.kerbs) edge += KERB_WIDTH;
-  add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, SHOULDER_DY);
-  add(-edge - p.shoulder, -edge, shoulder, SHOULDER_DY);
+  add(edge, edge + (p.shoulderLeft ?? p.shoulder), shoulder, SHOULDER_DY, 1);
+  add(-edge - p.shoulder, -edge, shoulder, SHOULDER_DY, -1);
   return strips;
 }
 
@@ -102,12 +104,48 @@ export interface RoadChunk {
   dispose(): void;
 }
 
-/** Optional per-sample tweaks from the motorway layout (junctions). */
+/** Optional per-sample tweaks from the motorway layout (junctions) or a circuit's pit lane. */
 export interface RoadHooks {
   /** Right edge line dashed (a slip lane beside lane 0). */
   rightEdgeDashed?: (i: number) => boolean;
-  /** No barrier on this side here (a slip road leaves or joins). */
+  /** No barrier on this side here (a slip road leaves or joins, the pit lane meets the track). */
   railGap?: (i: number, side: 1 | -1) => boolean;
+  /**
+   * A side corridor over the shoulder between samples i and i + 1 (the pit
+   * lane): its band at both, on that side (distances from the centreline,
+   * from the kerbs' edge out), drawn in `corridorColor` where it covers
+   * the shoulder strip; null where there is none.
+   */
+  corridor?: (i: number, side: 1 | -1) => [number, number, number, number] | null;
+  corridorColor?: number;
+  /** Nothing may stand at (sample i, u) (light posts on the pit lane). */
+  keepClear?: (i: number, u: number) => boolean;
+}
+
+/**
+ * Point of the lap's mesh at sample i, u across, dy up (world metres): the
+ * corner every row of the road mesh is built from. Real hairpins are tighter
+ * than the paved width: the inner edge is kept from folding over.
+ */
+export function rowPoint(road: RoadPath, i: number, u: number, dy: number): number[] {
+  const h = road.h(i);
+  if (road.loop) {
+    const k = road.curvature(i * DS);
+    if (k * u > 0.85) u = 0.85 / k;
+  }
+  const bank = road.loop ? road.loop.bank[((i % road.loop.n) + road.loop.n) % road.loop.n] * u : 0;
+  return [road.x(i) + Math.cos(h) * u, road.y(i) + bank + dy, road.z(i) - Math.sin(h) * u];
+}
+
+/**
+ * The shoulder strip [e0, e1] (on its side) between samples i and i + 1,
+ * split where a corridor covers it: [kept pieces, corridor piece], each as
+ * its band at both samples.
+ */
+function splitShoulder(e0: number, e1: number, band: [number, number, number, number]): { shoulder: number[][]; corridor: number[] } {
+  const c = (v: number) => Math.min(Math.max(v, e0), e1);
+  const [a0, b0, a1, b1] = band.map(c);
+  return { shoulder: [[e0, a0, e0, a1], [b0, e1, b1, e1]], corridor: [a0, b0, a1, b1] };
 }
 
 export interface RoadMaterials {
@@ -158,14 +196,8 @@ export function buildRoadChunk(
   const fence = new GeomBuilder();
 
   const pt = (i: number, u: number, dy: number): number[] => {
-    const h = road.h(i);
-    if (road.loop) {
-      // Real hairpins are tighter than the paved width: keep the inner edge from folding over.
-      const k = road.curvature(i * DS);
-      if (k * u > 0.85) u = 0.85 / k;
-    }
-    const bank = road.loop ? road.loop.bank[i % road.loop.n] * u : 0;
-    return [road.x(i) + Math.cos(h) * u - ox, road.y(i) + bank + dy - oy, road.z(i) - Math.sin(h) * u - oz];
+    const q = rowPoint(road, i, u, dy);
+    return [q[0] - ox, q[1] - oy, q[2] - oz];
   };
   const at = (s: number, u: number, dy: number): number[] => {
     const q = road.toWorld(s, u);
@@ -187,9 +219,26 @@ export function buildRoadChunk(
     depthR.push(skirtDepth(i, -1));
   }
 
+  /** A piece of strip from [u0, u1] at sample i to [v0, v1] at i + 1 (signed, u0 ≤ u1), unless it has no width. */
+  const piece = (i: number, u0: number, u1: number, v0: number, v1: number, dy: number, color: number | THREE.Color) => {
+    if (u1 - u0 > 1e-6 || v1 - v0 > 1e-6) g.quad(pt(i, u0, dy), pt(i, u1, dy), pt(i + 1, v0, dy), pt(i + 1, v1, dy), color);
+  };
+
   for (let i = i0; i < i1; i++) {
     for (const s of strips) {
-      g.quad(pt(i, s.u0, s.dy), pt(i, s.u1, s.dy), pt(i + 1, s.u0, s.dy), pt(i + 1, s.u1, s.dy), s.color(i));
+      const band = s.shoulder ? hooks.corridor?.(i, s.shoulder) : null;
+      if (!band) {
+        g.quad(pt(i, s.u0, s.dy), pt(i, s.u1, s.dy), pt(i + 1, s.u0, s.dy), pt(i + 1, s.u1, s.dy), s.color(i));
+        continue;
+      }
+      // The pit lane over the shoulder: its asphalt where it covers it, the shoulder either side.
+      const side = s.shoulder!;
+      const [e0, e1] = side > 0 ? [s.u0, s.u1] : [-s.u1, -s.u0];
+      const { shoulder, corridor } = splitShoulder(e0, e1, band);
+      const signed = (q: number[], dy: number, color: number | THREE.Color) =>
+        side > 0 ? piece(i, q[0], q[1], q[2], q[3], dy, color) : piece(i, -q[1], -q[0], -q[3], -q[2], dy, color);
+      for (const q of shoulder) signed(q, s.dy, s.color(i));
+      signed(corridor, s.dy, hooks.corridorColor ?? p.colors.asphalt);
     }
     if (p.kerbs) {
       kerbQuads(g, road, i, 1, pt);
@@ -264,7 +313,7 @@ export function buildRoadChunk(
       }
     }
 
-    if (p.lamps && i % 25 === 0) {
+    if (p.lamps && i % 25 === 0 && !hooks.keepClear?.(i, railU + 1.2)) {
       const u = railU + 1.2;
       const base = pt(i, u, 0);
       const h = road.h(i);
