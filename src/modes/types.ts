@@ -1,7 +1,8 @@
 import type { TyreParams } from '../vehicle/tyre';
 import type { CompoundId } from '../vehicle/tyreWear';
+import type { RockParams } from '../world/rocks';
 
-export type ModeId = 'f1' | 'drift' | 'highway';
+export type ModeId = 'f1' | 'drift' | 'highway' | 'crawler';
 
 export interface RoadParams {
   /** Asphalt width in metres. */
@@ -25,7 +26,8 @@ export interface RoadParams {
   kerbs: boolean;
   rails: boolean;
   lamps: boolean;
-  markings: 'f1' | 'country' | 'highway';
+  /** Paint on the road: a circuit's edge lines, a country road's, a motorway's lanes, or none on a dirt trail (two darker ruts). */
+  markings: 'f1' | 'country' | 'highway' | 'trail';
   hillAmp: number;
   hillScale: number;
   treeDensity: number;
@@ -43,6 +45,8 @@ export interface RoadParams {
   };
   /** Corners tighter than this radius (m) get red and white kerbs on circuits (default 260). */
   kerbRadius?: number;
+  /** Rocks strewn on the road (a dirt trail), felt by the wheels and drawn with the road; none by default. */
+  rocks?: RockParams;
 }
 
 /** Sound character of an engine (plain data: the audio code reads it, the mode config does not depend on it). */
@@ -180,7 +184,7 @@ export interface CarParams {
    * driftThrottle: throttle sets the rear wheelspin target (drift mode).
    */
   assist: { slipAngle: number; stiffness: number; damping: number; driftThrottle: boolean };
-  style: 'f1' | 'drift' | 'sedan';
+  style: 'f1' | 'drift' | 'sedan' | 'crawler';
   color: number;
 }
 

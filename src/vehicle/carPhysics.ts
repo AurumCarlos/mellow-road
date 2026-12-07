@@ -125,6 +125,13 @@ export class CarPhysics {
   readonly wheelRise = [0, 0, 0, 0];
   private riseV = [0, 0, 0, 0];
   /**
+   * Slope of that relief under each wheel along the car's heading (dy/dx,
+   * rocks; 0 elsewhere). The ground pushes back along its normal: a wheel
+   * climbing a rock's face is held back by its load × that slope (and
+   * pushed on coming down the far side), so a rock takes torque to climb.
+   */
+  readonly climb = [0, 0, 0, 0];
+  /**
    * The car's tyres (temperature, wear, compound), owned by the car and
    * handed to the physics: their grip scales each wheel's friction, and each
    * step heats and wears them. Null: tyres that never change (grip 1).
@@ -244,6 +251,30 @@ export class CarPhysics {
     if (this.axleShare[axle] === 0) return OPEN;
     if (this.lockers[axle === 0 ? 'front' : 'rear']) return LOCKED;
     return axle === 0 && this.p.drive === 'awd' && this.p.diffFront ? this.p.diffFront : this.p.diff;
+  }
+
+  /**
+   * Engages the next set of lockers: rear, then front and rear, then none
+   * (the centre is left as it is). Returns false on a car whose axles
+   * cannot be locked (not a four-wheel drive).
+   */
+  cycleLockers(): boolean {
+    if (this.p.drive !== 'awd') return false;
+    const l = this.lockers;
+    if (!l.rear) l.rear = true;
+    else if (!l.front) l.front = true;
+    else l.front = l.rear = false;
+    return true;
+  }
+
+  /**
+   * What the four-wheel drive is doing, for the HUD: the range (4H, 4L)
+   * and which axles are locked; null on a two-wheel drive.
+   */
+  drivetrainLabel(): string | null {
+    if (this.p.drive !== 'awd') return null;
+    const locked = (['front', 'rear'] as const).filter((_, axle) => this.axleDiff(axle as 0 | 1).type === 'locked');
+    return `${this.lowRange ? '4L' : '4H'} · ${locked.length ? locked.join(' + ') + ' locked' : 'open diffs'}`;
   }
 
   /** The centre differential as it works now (four-wheel drive only, else null). */
@@ -477,7 +508,7 @@ export class CarPhysics {
       const vl = this.vl[k];
       const kappa = (w.omega * R - vl) / Math.max(Math.abs(vl), SLIP_V_MIN);
       const f = combinedSlip(kappa, this.alpha[k], this.fmax[k], tyre, this.tf);
-      const fx = f.fx - clamp(vl / 0.5, -1, 1) * (p.rollingRes + this.drag[k]) * this.load[k];
+      const fx = f.fx - clamp(vl / 0.5, -1, 1) * (p.rollingRes + this.drag[k]) * this.load[k] - this.climb[k] * this.load[k];
       const fy = f.fy;
       const d = front ? this.steer : 0;
       const cs = Math.cos(d);
@@ -689,6 +720,7 @@ export class CarPhysics {
     this.alpha.fill(0);
     this.absGain.fill(1);
     this.relief.fill(0);
+    this.climb.fill(0);
     this.wheelRise.fill(0);
     this.riseV.fill(0);
     this.prevBeta = 0;

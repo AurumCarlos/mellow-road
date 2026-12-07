@@ -1,12 +1,13 @@
 # Mellow Road
 
-A zen 3D driving game in the browser: an endless, procedurally generated road, with no timer and no game over. Three modes on the same engine:
+A zen 3D driving game in the browser: an endless, procedurally generated road, with no timer and no game over. Four modes on the same engine:
 
 - **Highway**: four lanes, AI traffic, realistic road-car physics, collisions.
 - **F1**: aero downforce, lots of grip, around 330 km/h, a winding track with kerbs.
 - **Drift**: rear-wheel drive, tight forest bends, long controlled slides.
+- **Crawler**: a four-wheel-drive off-roader on a narrow, steep dirt trail strewn with rocks, with a low range and lockable differentials.
 
-You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suzuka, Interlagos…) with any of the three cars. Just pick the track in the menu. On a circuit, a lap timer is shown.
+You can also drive **40 real F1 circuits** (Monaco, Monza, Spa, Silverstone, Suzuka, Interlagos…) with any of the cars. Just pick the track in the menu. On a circuit, a lap timer is shown.
 
 TypeScript, Vite and Three.js only. Models and textures are generated in code. Engines and tyre squeal play real recordings (CC0 / public domain loops in `public/sounds/`, credited in `public/sounds/CREDITS.md`), the engines pitched to the simulated rpm; wind and impacts are synthesised (from a six-second noise that loops without a seam). The F1 bank is five loops cut from two trackside recordings of racing engines, a V6 formula car low in the rev range and a 2012 Formula 1 V8 high up; `scripts/build-engine-loops.cjs` rebuilds them (it tracks the firing frequency through each stretch, resamples it to a steady pitch, cuts whole engine cycles and evens out the level cycle by cycle), and the loudest loop never plays below 0.8× or above 1.25× its recorded speed. Two F1 loops pitched to the same note beat against each other, so they crossfade over a narrow band only, and no gearshift sweeps through a crossfade: the top loop alone covers the upshifts (12 300 down to ~10 400 rpm), the one below it the downshifts under braking (8 800 to 9 900 rpm). At a steady rpm no loop is heard repeating (`src/core/engineLoops.ts`): each recording is re-seamed once decoded (decoder padding trimmed, tail blended over head in whole engine cycles, loudness evened out cycle by cycle), then played as three copies at offsets where they sound least alike, hopping from one to another at irregular moments where they match, with a crossfade normalised by how well they match. So is the rhythm of the drivetrain, in WebAudio: a crack and a dip of the engine on each upshift, a throttle blip on downshifts, pops and crackles when you lift off at high revs, and the chop of the rev limiter. Each mode sets their strength and how much load the note loses while an upshift cuts the drive: none on the F1 (a seamless gearbox, a slight dip under a brief low "tac"), a lift on the road and drift cars; loud pops on the drift car, soft on the road car.
 
@@ -19,7 +20,7 @@ npm install
 npm run dev      # runs the game at http://localhost:5173
 npm run build    # type-checks, then builds dist/
 npm run preview  # serves the build
-npm test         # tests of the pure functions (tyres, vehicle, four-wheel drive, IDM, SAT, impulses, road, kerbs, engine and rolling sound events)
+npm test         # tests of the pure functions (tyres, vehicle, four-wheel drive, crawler and rocks, IDM, SAT, impulses, road, kerbs, engine and rolling sound events)
 npm run lint
 ```
 
@@ -35,6 +36,8 @@ npm run lint
 | Gear up / down (manual gearbox) | E / Q | RB / LB |
 | Hide the HUD | H | Back / View |
 | Pit limiter (circuits with a pit lane in play) | L | left stick press |
+| Low / high range (four-wheel drive, at a crawl) | G | D-pad up |
+| Lock the differentials: rear, front + rear, open (four-wheel drive) | X | D-pad down |
 | Settings | Esc | Start / Menu |
 | Developer mode (see Trackside data) | ` (² on AZERTY) | |
 
@@ -81,11 +84,12 @@ The simulation runs at a fixed 120 Hz step (two 240 Hz sub-steps for the player'
    **Kerbs** are not part of that plane: their relief pushes each wheel up through its tyre, a 250 kN/m spring in series with the corner's spring and damper (solved implicitly; its ~10 ms time constant is the wheel's), so it compresses that corner and loads that tyre. A wheel whose load falls to zero is off the ground: a sausage kerb launches one. The ridges reach the suspension only as fast as the 240 Hz steps can follow them: averaged over a 20 cm contact patch, and faded out between 30 and 60 Hz (from 32 to 65 km/h on a standard kerb); beyond, the buzz is the sound's and the gamepad's.
 7. **Steering**: the steering angle decreases with speed (proportional to 1/(1+(v/v_ref)²)) to calm steering into the corner. Counter-steer, on the other hand, can go up to the angle of the path as soon as the car really slides, as a driver catching a slide would. Keyboard inputs ramp up gradually and return to centre faster.
 
-Each mode's parameters are in `src/modes/{highway,f1,drift}.ts`.
+Each mode's parameters are in `src/modes/{highway,f1,drift,crawler}.ts`.
 
 - **Highway**: 1400 kg, 2.7 m wheelbase, front-wheel drive, 60 % of the weight on the front and front-biased roll stiffness, hence natural understeer. The rear tyre loses grip past its peak more sharply than the front. At 180 km/h, a sharp uncorrected left-right flick makes the rear let go into a spin. With a quick counter-steer (0.2 s reaction), the same manoeuvre at 165 km/h reaches about 30° of slide and then recovers. At 90 km/h, it stays under 6° of slip, and a calm lane change at 180 km/h stays under 1°. Brakes are 82 % on the front: without ABS, the front wheels lock and the car goes straight on; with ABS, it keeps turning while braking.
 - **F1**: 800 kg, Cl·A of 4.2. At 250 km/h, downforce almost doubles the load on the tyres: about 3.2 g against 2 g at 100 km/h. Traction control holds rear slip around 0.08 at launch, against 1 without it, and the car accelerates harder.
 - **Drift**: 480 N·m rear-wheel drive, **40 % front / 60 % rear weight distribution** like a rear-engined car, rear tyres with less grip and a progressive drop past the peak. The overhanging rear mass creates a pendulum effect: lifting off mid-corner, the centrifugal force on the heavy rear wins and the car pivots (about 80° of slip without aid, against 17° with a 52/48 split). The same weight loads the driven wheels and helps drive out of the slide. The limited-slip differential keeps both rear wheels together; at full throttle from a standstill, they spin (slip ratio of 1.6) and the revs shoot up. The tests hold a slide always above 30° for more than 8 seconds, without dropping below 45 km/h.
+- **Crawler**: 2.1 t, 2.45 m wheelbase, 35-inch tyres, 600 N·m. A part-time transfer case: four-wheel drive with the centre locked, a 4:1 low range (84:1 overall in first) and open axle differentials that the driver locks (X), the rear first. Soft, long suspension (1.2 Hz, 12°/g, body stops at 30 cm and 17°), a quick automatic (a 0.35 s cut in low range halfway up a steep climb rolls the car back) and traction control. It drives a 5 m dirt trail (82 % grip) with grades up to 50 % and rocks up to 38 cm tall, about one every 9 m (`src/world/rocks.ts`): each is a smooth hump the wheels climb (`CarPhysics.relief`) and push against (`CarPhysics.climb`: the face holds a wheel back by its load × the rock's slope, and pushes it on coming down), drawn with the road at the heights the wheels feel (within 2 cm). `tests/crawler.test.ts`: from a standstill it climbs the trail's steepest grade in either range without rolling back; coasting into a rock at 6 km/h, its face stops the car and rolls it back, where the relief alone would let it roll 2.8 m on; a touch of throttle (5 %) in low range takes it over at a walk (6 km/h); crossed up 25 % uphill, with a wheel unloaded, open differentials crawl at 3.4 km/h and lockers climb out (46 km/h after 6 s).
 
 These figures are checked by `tests/vehicle.test.ts`.
 
